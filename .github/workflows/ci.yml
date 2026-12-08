@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["public-release-*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_image:
+        description: "Base container image with CANN 9.3.0 + torch/torch-npu + tilelang"
+        required: false
+        default: ""
+
+jobs:
+  l1-static-checks:
+    name: L1 Manifest, Patches & Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python3 -m pip install --quiet pytest
+      - name: Run L1 unit tests
+        run: pytest -sv tests/test_manifest_and_patches.py
+
+  l2-l3-cpu-build:
+    name: L2/L3 Pure-CPU Wheels & JIT Cache Build
+    needs: l1-static-checks
+    if: startsWith(github.ref, 'refs/tags/public-release-') || (github.event_name == 'workflow_dispatch' && inputs.build_image != '')
+    runs-on: [self-hosted, linux, ARM64]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches manifest.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXPECTED=$(python3 -c "import json; print(json.load(open('manifest.json'))['release_tag'])")
+          test "$TAG" = "$EXPECTED" || { echo "Tag $TAG != manifest release_tag $EXPECTED"; exit 1; }
+      - name: Build wheels and JIT cache inside CPU container
+        env:
+          BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE }}
+        run: |
+          test -n "$BUILD_IMAGE"
+          docker run --rm --security-opt seccomp=unconfined \
+            -v "$PWD:/repo" \
+            -w /repo \
+            "$BUILD_IMAGE" \
+            bash -c '
+              set -euo pipefail
+              python3 -m pip install -q auditwheel patchelf tree-sitter==0.25.2 tree-sitter-cpp==0.23.4
+              bash scripts/build_all.sh
+            '
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-build-a5-cann930
+          path: dist/release/*
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/public-release-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/release/*

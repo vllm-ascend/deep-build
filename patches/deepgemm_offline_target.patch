@@ -1,0 +1,125 @@
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 95c388b..b278590 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -231,6 +231,43 @@ static void fp8_fp4_mega_moe(
+     });
+ }
+ 
++static void compile_mega_moe_offline(
++    uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank,
++    uint32_t num_topk, uint32_t hidden, uint32_t intermediate_hidden,
++    uint32_t num_shared_experts, bool y_is_fp32, bool has_rms_weight,
++    const std::optional<bool>& low_latency,
++    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0) {
++    DJ_HOST_ASSERT(runtime->get_dry_run(), "compile_mega_moe_offline requires dry_run=True");
++    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
++    const auto workspace = [&]() -> layout::Workspace {
++        const auto raw_ws = get_workspace(
++            num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
++            hidden, intermediate_hidden, num_shared_experts);
++        if (base_num_experts > 0) {
++            const auto base_ws = get_workspace(
++                num_ranks, base_num_experts, num_max_tokens_per_rank, base_num_topk,
++                hidden, intermediate_hidden, num_shared_experts);
++            return layout::Workspace{raw_ws.config, base_ws.num_max_progress_blocks};
++        }
++        return raw_ws;
++    }();
++    const auto y = torch::empty(
++        {0, static_cast<int64_t>(hidden)},
++        torch::TensorOptions().device(torch::kMeta).dtype(y_is_fp32 ? torch::kFloat32 : torch::kBFloat16));
++    launch_mega_moe({
++        .workspace = workspace,
++        .sym_buffer = {0, 0, nullptr},
++        .y = y,
++        .cumulative_local_expert_recv_stats = nullptr,
++        .weights = {},
++        .num_tokens = 0,
++        .activation_clamp = 0.0f,
++        .rms_weight = has_rms_weight ? reinterpret_cast<void*>(1) : nullptr,
++        .rms_eps = 0.0f,
++        .low_latency = low_latency,
++    });
++}
++
+ static void register_apis(py::module_& m) {
+     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+     py::class_<SymmBuffer>(m, "SymmBuffer")
+@@ -251,6 +285,12 @@ static void register_apis(py::module_& m) {
+           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
+           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
++    m.def("compile_mega_moe_offline", &compile_mega_moe_offline,
++          py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"),
++          py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"),
++          py::arg("num_shared_experts") = 0, py::arg("y_is_fp32") = false,
++          py::arg("has_rms_weight") = false, py::arg("low_latency") = py::none(),
++          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0);
+ }
+ 
+ } // namespace deep_gemm::mega_moe
+diff --git a/csrc/apis/runtime.hpp b/csrc/apis/runtime.hpp
+index 0239fd7..f64920f 100644
+--- a/csrc/apis/runtime.hpp
++++ b/csrc/apis/runtime.hpp
+@@ -13,6 +13,22 @@ static void register_apis(py::module_& m) {
+     py::register_exception<deep_jit::CacheMiss>(m, "ProjectionCacheMiss");
+     m.def("set_projection_cache_only", [](bool enabled) { projection_cache_only = enabled; });
+ 
++    m.def("set_offline_device", [](const std::string& soc_name, int64_t npu_arch, int64_t num_aicore_cores,
++                                   int64_t num_vec_cores) {
++        deep_jit::ascend::DeviceProperties prop{};
++        prop.soc_name = soc_name;
++        prop.npu_arch = npu_arch;
++        prop.num_aicore_cores = num_aicore_cores;
++        prop.num_cube_cores = num_aicore_cores;
++        prop.num_vec_cores = num_vec_cores;
++        deep_jit::ascend::Device::set_offline_prop(std::move(prop));
++    }, py::arg("soc_name") = "Ascend950DT_9582", py::arg("npu_arch") = 3510,
++       py::arg("num_aicore_cores") = 32, py::arg("num_vec_cores") = 64);
++
++    m.def("clear_offline_device", []() {
++        deep_jit::ascend::Device::clear_offline_prop();
++    });
++
+     m.def("get_num_sms", []() -> int {
+         return runtime->get_num_sms();
+     });
+diff --git a/third-party/deep-jit/include/deep_jit/backend/ascend/device.hpp b/third-party/deep-jit/include/deep_jit/backend/ascend/device.hpp
+index 67c1627..41914a2 100644
+--- a/third-party/deep-jit/include/deep_jit/backend/ascend/device.hpp
++++ b/third-party/deep-jit/include/deep_jit/backend/ascend/device.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ 
+ #include <deep_jit/backend/ascend/driver.hpp>
+@@ -25,10 +26,24 @@ struct DeviceProperties {
+ class Device {
+     DeviceProperties prop{};
+     bool initialized = false;
++    inline static std::optional<DeviceProperties> offline_prop = std::nullopt;
+ 
+ public:
++    static void set_offline_prop(DeviceProperties new_prop) {
++        offline_prop = std::move(new_prop);
++    }
++
++    static void clear_offline_prop() {
++        offline_prop.reset();
++    }
++
+     const DeviceProperties& get_prop() {
+         if (not initialized) {
++            if (offline_prop.has_value()) {
++                prop = *offline_prop;
++                initialized = true;
++                return prop;
++            }
+             int device_index = 0;
+             DJ_ACL_CHECK(driver::lazy_aclrtGetDevice(&device_index));
+             const char* soc_name = driver::lazy_aclrtGetSocName();

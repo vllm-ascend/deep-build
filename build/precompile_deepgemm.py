@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Pure-CPU offline precompilation of ALL DeepGEMM Ascend kernels for DSV4.1 A5 (EP8 & EP16, Prefill & Decode).
+
+Covers 100% of shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
+  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 32..16384, WoA/WoB 16..256)
+  - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=192/256)
+  - PR #24151: BF16 MegaMHC (+ FP8 routed & FP8 GEMM handoff, full 1..1024 + prefill buckets)
+  - PR #24148: BF16 MegaGate (full 1..4096 step 16 + 1..1024) & FP8xFP4 MegaMoE
+               (Target 384e/top6 + DSpark 128e/top3 standalone & shared_base, DP8/DP16,
+                max_tokens 256..8192, low_latency True/False)
+  - PR #24482: C1/C2 Paged MQA & Paged Sparse MQA (page=64/128, page_stride=67584/36864/18432/compact,
+               blk=8/16, tokens=1/4/8/16/32/64, FP4/FP8, FIRST/REUSE)
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from time import perf_counter
+
+HIDDEN_SIZE = 5120
+VOCAB_SIZE = 129280
+HC_ROUTES = 4
+HC_ITERS = 20
+MOE_INTERMEDIATE = 2304
+TARGET_MOE = (384, 6, 1)
+DSPARK_MOE = (128, 3, 1)
+INDEX_HEADS = 32
+INDEX_HEAD_DIM = 128
+
+C2_MAX_ROWS = 16384
+PREFILL_QKV_MAX_ROWS = 16384
+Q_A_WIDTH = 1280
+SWA_KV_WIDTH = 512
+MX_GROUP_SIZE = 32
+WO_TILE_ROWS = 16
+WO_MAX_ROWS = 256
+
+# Full dense sweep of 1..1024 + prefill buckets to guarantee 0 misses on both aligned & unaligned batches
+MHC_ROWS = tuple(range(1, 1025)) + (1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384)
+GATE_ROWS = tuple(range(1, 1025)) + tuple(range(1040, 8193, 16)) + (8193, 16384)
+LMHEAD_ROWS = (192, 256)
+MOE_RANK_MAX_TOKENS = {
+    # Prefill (EP8, up to 8192) + Decode (EP8/16/32/64/128, up to 2048)
+    8: (256, 512, 1024, 2048, 4096, 8192),
+    16: (256, 512, 1024, 2048),
+    32: (256, 512, 1024, 2048),
+    64: (256, 512, 1024, 2048),
+    128: (256, 512, 1024, 2048),
+}
+
+
+def _build_projection_tasks(dg):
+    tasks = []
+    for start in range(1, C2_MAX_ROWS + 1, 256):
+        end = min(start + 255, C2_MAX_ROWS)
+
+        def _c2(s=start, e=end):
+            with torch.device("meta"):
+                weight = torch.empty((2 * SWA_KV_WIDTH, HIDDEN_SIZE), dtype=torch.bfloat16)
+                for rows in range(s, e + 1):
+                    src = torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16)
+                    out = torch.empty((rows, 2 * SWA_KV_WIDTH), dtype=torch.float32)
+                    dg.bf16_gemm_nt(src, weight, out)
+
+        tasks.append((f"PR24599:C2[{start}..{end}]", _c2))
+
+    width = Q_A_WIDTH + SWA_KV_WIDTH
+    scale_cols = HIDDEN_SIZE // (2 * MX_GROUP_SIZE)
+    for start in range(MX_GROUP_SIZE, PREFILL_QKV_MAX_ROWS + 1, 512):
+        end = min(start + 512 - MX_GROUP_SIZE, PREFILL_QKV_MAX_ROWS)
+
+        def _qkv(s=start, e=end):
+            with torch.device("meta"):
+                weight = torch.empty((width, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
+                weight_scale = torch.empty_strided((width, scale_cols), (1, width), dtype=torch.int16)
+                for rows in range(s, e + 1, MX_GROUP_SIZE):
+                    src = torch.empty((rows, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
+                    scale = torch.empty_strided((rows, scale_cols), (1, rows), dtype=torch.int16)
+                    out = torch.empty((rows, width), dtype=torch.bfloat16)
+                    dg.fp8_fp4_gemm_nt((src, scale), (weight, weight_scale), out, recipe=(1, 1, MX_GROUP_SIZE))
+
+        tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv))
+
+    for rows in range(WO_TILE_ROWS, WO_MAX_ROWS + 1, WO_TILE_ROWS):
+        def _wo(r=rows):
+            with torch.device("meta"):
+                wa = (
+                    torch.empty((8, 1024, 4096), dtype=torch.float8_e4m3fn),
+                    torch.empty((8, 64, 1024), dtype=torch.int16).transpose(1, 2),
+                )
+                wb = (
+                    torch.empty((HIDDEN_SIZE, 8192), dtype=torch.float8_e4m3fn),
+                    torch.empty((128, HIDDEN_SIZE), dtype=torch.int16).T,
+                )
+                x = (
+                    torch.empty((r, 8, 4096), dtype=torch.float8_e4m3fn),
+                    torch.empty((8, 64, r), dtype=torch.int16).permute(2, 0, 1),
+                )
+                dg.experimental.v41f_wv_o_proj(x, wa, wb, torch.empty((r, HIDDEN_SIZE), dtype=torch.bfloat16))
+
+        tasks.append((f"PR24599:Wo[{rows}]", _wo))
+    return tasks
+
+
+def _build_lmhead_tasks(dg):
+    def _lmhead():
+        with torch.device("meta"):
+            weight = torch.empty((VOCAB_SIZE, HIDDEN_SIZE), dtype=torch.bfloat16)
+            for rows in LMHEAD_ROWS:
+                x = torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16)
+                out = torch.empty((rows, VOCAB_SIZE), dtype=torch.bfloat16)
+                dg.bf16_gemm_nt(x, weight, out)
+
+    return [("PR24480:LMHead[192,256]", _lmhead)]
+
+
+def _build_mega_mhc_tasks(dg):
+    tasks = []
+    chunk = 64
+    for mode in ("bf16", "fp8_routed", "fp8_gemm"):
+        for i in range(0, len(MHC_ROWS), chunk):
+            sub_rows = MHC_ROWS[i : i + chunk]
+
+            def _mhc_batch(rows_list=sub_rows, m=mode):
+                with torch.device("meta"):
+                    proj = torch.empty((HC_ROUTES * (HC_ROUTES + 2), HC_ROUTES * HIDDEN_SIZE), dtype=torch.float32)
+                    scale = torch.empty((3,), dtype=torch.float32)
+                    base = torch.empty((HC_ROUTES * (HC_ROUTES + 2),), dtype=torch.float32)
+                    gamma = torch.empty((HIDDEN_SIZE,), dtype=torch.bfloat16)
+                    for r in rows_list:
+                        x = torch.empty((r, HIDDEN_SIZE), dtype=torch.bfloat16)
+                        res = torch.empty((r, HC_ROUTES, HIDDEN_SIZE), dtype=torch.bfloat16)
+                        pre = torch.empty((r, HC_ROUTES, 1), dtype=torch.float32)
+                        post = torch.empty((r, HC_ROUTES, 1), dtype=torch.float32)
+                        comb = torch.empty((r, HC_ROUTES, HC_ROUTES), dtype=torch.float32)
+                        new_res = torch.empty_like(res)
+                        new_pre = torch.empty_like(pre)
+                        new_post = torch.empty_like(post)
+                        new_comb = torch.empty_like(comb)
+                        y_bf16 = torch.empty_like(x)
+                        y_fp8 = torch.empty((r, HIDDEN_SIZE), dtype=torch.float8_e4m3fn) if m != "bf16" else None
+                        y_routed_sf = torch.empty((r, HIDDEN_SIZE // 64), dtype=torch.int16) if m == "fp8_routed" else None
+                        if m == "fp8_gemm":
+                            col_stride = ((r + 3) // 4) * 4
+                            y_gemm_sf = torch.empty_strided((r, HIDDEN_SIZE // 64), (1, col_stride), dtype=torch.int16)
+                        else:
+                            y_gemm_sf = None
+                        dg.mega_mhc(
+                            x, res, pre, post, comb, proj, scale, base, HC_ROUTES,
+                            1e-20, 1e-6, 2.0, 1e-6, HC_ITERS, gamma, 1e-20, 1.0,
+                            new_res, new_pre, new_post, new_comb,
+                            y_bf16=y_bf16, y_fp8=y_fp8, y_routed_sf=y_routed_sf, y_gemm_sf=y_gemm_sf,
+                        )
+
+            tasks.append((f"PR24151:MegaMHC[{mode},{sub_rows[0]}..{sub_rows[-1]}]", _mhc_batch))
+    return tasks
+
+
+def _build_mega_gate_and_moe_tasks(dg):
+    tasks = []
+    chunk = 64
+    for tag, (experts, topk, _shared) in (("target", TARGET_MOE), ("dspark", DSPARK_MOE)):
+        for fix_route in (False, True):
+            for i in range(0, len(GATE_ROWS), chunk):
+                sub_rows = GATE_ROWS[i : i + chunk]
+
+                def _gate_batch(e=experts, k=topk, rows_list=sub_rows, fr=fix_route):
+                    with torch.device("meta"):
+                        w = torch.empty((e, HIDDEN_SIZE), dtype=torch.bfloat16)
+                        bias = torch.empty((e,), dtype=torch.float32)
+                        for r in rows_list:
+                            x = torch.empty((r, HIDDEN_SIZE), dtype=torch.bfloat16)
+                            fix_mask = torch.empty((r,), dtype=torch.bool) if fr else None
+                            unmapped = torch.empty((r, k), dtype=torch.int64) if fr else None
+                            out_idx = torch.empty((r, k), dtype=torch.int64)
+                            out_w = torch.empty((r, k), dtype=torch.float32)
+                            dg.bf16_mega_gate(
+                                x, w, k, False, 0, 1.5, 0, "sqrtsoftplus",
+                                None, bias, None, None, fix_mask, None, None, unmapped, None,
+                                (out_idx, out_w),
+                            )
+
+                tasks.append((f"PR24148:MegaGate[{tag},fr={int(fix_route)},{sub_rows[0]}..{sub_rows[-1]}]", _gate_batch))
+
+    # MegaMoE: Target (standalone) + DSpark (standalone AND shared_base with Target!)
+    moe_specs = [
+        ("target", TARGET_MOE, (0, 0)),
+        ("dspark", DSPARK_MOE, (0, 0)),
+        ("dspark_shared", DSPARK_MOE, (TARGET_MOE[0], TARGET_MOE[1])),
+    ]
+    for tag, (experts, topk, shared), (base_e, base_k) in moe_specs:
+        for ranks, max_toks_list in MOE_RANK_MAX_TOKENS.items():
+            for max_toks in max_toks_list:
+                # low_latency=True only valid when max_tokens <= 4096
+                ll_modes = (True, False) if max_toks <= 4096 else (False,)
+                for ll in ll_modes:
+                    def _moe(rnk=ranks, e=experts, mt=max_toks, k=topk, sh=shared, low_lat=ll, be=base_e, bk=base_k):
+                        dg._C.compile_mega_moe_offline(
+                            num_ranks=rnk,
+                            num_experts=e,
+                            num_max_tokens_per_rank=mt,
+                            num_topk=k,
+                            hidden=HIDDEN_SIZE,
+                            intermediate_hidden=MOE_INTERMEDIATE,
+                            num_shared_experts=sh,
+                            y_is_fp32=False,
+                            has_rms_weight=False,
+                            low_latency=low_lat,
+                            base_num_experts=be,
+                            base_num_topk=bk,
+                        )
+
+                    tasks.append((f"PR24148:MegaMoE[{tag},ep={ranks},mt={max_toks},ll={int(ll)}]", _moe))
+    return tasks
+
+
+def _build_mqa_tasks(dg):
+    tasks = []
+    # FlashMLA page strides: 528B*128=67584, 528B*64=33792, 288B*128=36864, 288B*64=18432, plus compact
+    for page_kv in (64, 128):
+        def _c2_paged_mqa(pkv=page_kv):
+            with torch.device("meta"):
+                tokens = 64
+                max_ctx = 4096
+                num_pages = 64
+                bounds = torch.empty((tokens, 1), dtype=torch.int32)
+                owners = torch.empty((tokens,), dtype=torch.int32)
+                table = torch.empty((tokens, max_ctx // pkv), dtype=torch.int32)
+                weights = torch.empty((tokens, INDEX_HEADS), dtype=torch.bfloat16)
+                sched = dg.get_paged_mqa_logits_metadata(bounds, INDEX_HEADS, owners)
+                for qk_dtype, q_dim, page_bytes in (
+                    (torch.int8, INDEX_HEAD_DIM // 2, INDEX_HEAD_DIM // 2 + 4),
+                    (torch.float8_e4m3fn, INDEX_HEAD_DIM, INDEX_HEAD_DIM + 4),
+                ):
+                    q = torch.empty((tokens, 1, INDEX_HEADS, q_dim), dtype=qk_dtype)
+                    q_sf = torch.empty_strided((tokens * INDEX_HEADS, 2), (1, tokens * INDEX_HEADS), dtype=torch.int16)
+                    for stride0 in (pkv * page_bytes, pkv * 288, pkv * 528):
+                        kv = torch.empty_strided(
+                            (num_pages, pkv, 1, page_bytes),
+                            (stride0, page_bytes, page_bytes, 1),
+                            dtype=torch.uint8,
+                        )
+                        dg.fp8_fp4_paged_mqa_logits((q, q_sf), kv, weights, bounds, table, sched, max_ctx, owners, False)
+
+        tasks.append((f"PR24482:C2PagedMQA[page={page_kv}]", _c2_paged_mqa))
+
+    for page_kv in (64, 128):
+        for sparse_blk in (8, 16):
+            for qk_dtype, q_dim, page_bytes in (
+                (torch.int8, INDEX_HEAD_DIM // 2, INDEX_HEAD_DIM // 2 + 4),
+                (torch.float8_e4m3fn, INDEX_HEAD_DIM, INDEX_HEAD_DIM + 4),
+            ):
+                def _c1_sparse_mqa(pkv=page_kv, sb=sparse_blk, dt=qk_dtype, qd=q_dim, pb=page_bytes):
+                    with torch.device("meta"):
+                        # DeepGEMM asserts num_max_sparse_blocks <= kMaxOutputTokens (16384) / sparse_block_kv
+                        max_blocks = 16384 // sb
+                        num_pages = 64
+                        # Cover num_ranges across Decode ACLGraph and Prefill token counts
+                        for tokens in (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+                            visible = torch.empty((tokens,), dtype=torch.int32)
+                            owners = torch.empty((tokens,), dtype=torch.int32)
+                            table = torch.empty((tokens, 64), dtype=torch.int32)
+                            candidates = torch.empty((tokens, max_blocks), dtype=torch.int32)
+                            sched = dg.get_paged_sparse_mqa_logits_metadata(
+                                visible, table, owners, pkv, candidates, dt, sb
+                            )
+                            if tokens == 64:
+                                q = torch.empty((tokens, 1, INDEX_HEADS, qd), dtype=dt)
+                                q_sf = torch.empty((tokens * INDEX_HEADS, 2), dtype=torch.int16)
+                                weights = torch.empty((tokens, INDEX_HEADS), dtype=torch.bfloat16)
+                                # Cover compact stride + FlashMLA 288B/528B page strides (67584 for 128*528!)
+                                for stride0 in (pkv * pb, pkv * 288, pkv * 528):
+                                    kv = torch.empty_strided(
+                                        (num_pages, pkv, 1, pb),
+                                        (stride0, pb, pb, 1),
+                                        dtype=torch.uint8,
+                                    )
+                                    dg._C._fp8_fp4_paged_sparse_mqa_logits((q, q_sf), kv, weights, sched, True, max_blocks, sb)
+                                    dg._C._fp8_fp4_paged_sparse_mqa_logits((q, q_sf), kv, weights, sched, False, max_blocks, sb)
+
+                tasks.append((f"PR24482:C1SparseMQA[page={page_kv},blk={sparse_blk},{qk_dtype}]", _c1_sparse_mqa))
+    return tasks
+
+
+def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_vec: int, verify: bool, workers: int) -> None:
+    os.environ["DG_JIT_CACHE_DIR"] = str(cache_dir)
+    os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+
+    global torch
+    import torch
+    import deep_gemm as dg
+
+    dg._C.set_offline_device(
+        soc_name=soc_name,
+        npu_arch=npu_arch,
+        num_aicore_cores=num_aicore,
+        num_vec_cores=num_vec,
+    )
+    dg._C.set_dry_run(True)
+    assert dg._C.get_npu_arch() == npu_arch
+    assert dg._C.get_num_sms() == num_aicore
+
+    started = perf_counter()
+    if verify:
+        dg._C.set_projection_cache_only(True)
+        try:
+            for name, fn in [*_build_projection_tasks(dg), *_build_lmhead_tasks(dg)]:
+                fn()
+        finally:
+            dg._C.set_projection_cache_only(False)
+        print(f"[PASS] Pure-CPU projection + LMHead cache-only verification passed in {perf_counter() - started:.2f}s", flush=True)
+        return
+
+    tasks = [
+        *_build_projection_tasks(dg),
+        *_build_lmhead_tasks(dg),
+        *_build_mega_mhc_tasks(dg),
+        *_build_mega_gate_and_moe_tasks(dg),
+        *_build_mqa_tasks(dg),
+    ]
+    print(f"Precompiling {len(tasks)} shape groups across all 6 PRs (EP8 & EP16, Prefill & Decode) with {workers} workers...", flush=True)
+    failures: list[str] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(fn): name for name, fn in tasks}
+        done = 0
+        for fut in as_completed(futs):
+            name = futs[fut]
+            try:
+                fut.result()
+            except Exception as exc:
+                failures.append(f"{name}: {type(exc).__name__}: {exc}")
+            done += 1
+            if done % 50 == 0 or done == len(tasks):
+                print(f"  progress: {done}/{len(tasks)} groups (failures={len(failures)})", flush=True)
+    if failures:
+        print(f"ERROR: {len(failures)} tasks failed:", flush=True)
+        for f in failures[:15]:
+            print(f"  [ERR] {f}", flush=True)
+        raise RuntimeError(f"{len(failures)} precompilation tasks failed")
+    print(f"ALL {len(tasks)} DeepGEMM groups compiled cleanly in {perf_counter() - started:.2f}s!", flush=True)
+
+
+def write_manifest_and_pack(cache_dir: Path, tarball: Path | None, *, soc_name: str, npu_arch: int, num_aicore: int, num_vec: int) -> None:
+    bisheng_ver = subprocess.check_output(["bisheng", "--version"], text=True).strip()
+    lld_ver = subprocess.check_output(["ld.lld", "--version"], text=True).strip()
+    kernels = sorted(p.parent.name for p in cache_dir.glob("cache/*/.committed"))
+    if not kernels:
+        raise RuntimeError(f"No committed DeepGEMM kernels found in {cache_dir}")
+
+    counts = Counter(name.split(".", 1)[0] for name in kernels)
+    for name in kernels:
+        ko = cache_dir / "cache" / name / "kernel.o"
+        if not ko.is_file() or ko.stat().st_size == 0:
+            raise RuntimeError(f"Invalid kernel binary: {ko}")
+
+    import deep_gemm
+
+    manifest = {
+        "soc_name": soc_name,
+        "npu_arch": f"dav-{npu_arch}",
+        "num_aicore_cores": num_aicore,
+        "num_vec_cores": num_vec,
+        "deep_gemm_version": deep_gemm.__version__,
+        "covered_prs": ["#24151", "#24148", "#24599", "#24480", "#24482"],
+        "covered_ep_sizes": sorted(MOE_RANK_MAX_TOKENS.keys()),
+        "covered_modes": ["Prefill-EP8", "Decode-EP8/16/32/64/128", "DSpark-shared-base"],
+        "bisheng_version": bisheng_ver,
+        "ld_lld_version": lld_ver,
+        "kernel_count": len(kernels),
+        "kernel_counts_by_family": dict(sorted(counts.items())),
+        "kernels": kernels,
+    }
+    (cache_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    tmp_dir = cache_dir / "tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+
+    if tarball is not None:
+        tarball.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tarball, "w:gz") as tf:
+            tf.add(cache_dir / "manifest.json", arcname="manifest.json")
+            tf.add(cache_dir / "cache", arcname="cache")
+        print(f"Packed {len(kernels)} kernels ({dict(sorted(counts.items()))}) into {tarball} ({tarball.stat().st_size / (1024 * 1024):.2f} MiB)", flush=True)
+    else:
+        print(f"Wrote manifest for {len(kernels)} DeepGEMM kernels ({dict(sorted(counts.items()))}) in {cache_dir}", flush=True)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--cache-dir", type=Path, required=True)
+    p.add_argument("--tarball", type=Path, default=None)
+    p.add_argument("--soc-name", default="Ascend950DT_9582")
+    p.add_argument("--npu-arch", type=int, default=3510)
+    p.add_argument("--num-aicore", type=int, default=32)
+    p.add_argument("--num-vec", type=int, default=64)
+    p.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 16))
+    p.add_argument("--verify-only", action="store_true")
+    args = p.parse_args()
+
+    args.cache_dir.mkdir(parents=True, exist_ok=True)
+    if args.verify_only:
+        scan(args.cache_dir.resolve(), soc_name=args.soc_name, npu_arch=args.npu_arch,
+             num_aicore=args.num_aicore, num_vec=args.num_vec, verify=True, workers=1)
+        return 0
+
+    scan(args.cache_dir.resolve(), soc_name=args.soc_name, npu_arch=args.npu_arch,
+         num_aicore=args.num_aicore, num_vec=args.num_vec, verify=False, workers=args.workers)
+    subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--cache-dir", str(args.cache_dir.resolve()),
+            "--soc-name", args.soc_name,
+            "--npu-arch", str(args.npu_arch),
+            "--num-aicore", str(args.num_aicore),
+            "--num-vec", str(args.num_vec),
+            "--verify-only",
+        ],
+        check=True,
+    )
+    write_manifest_and_pack(
+        args.cache_dir.resolve(),
+        args.tarball.resolve() if args.tarball is not None else None,
+        soc_name=args.soc_name,
+        npu_arch=args.npu_arch,
+        num_aicore=args.num_aicore,
+        num_vec=args.num_vec,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

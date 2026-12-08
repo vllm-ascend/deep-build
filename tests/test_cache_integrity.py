@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""L3 verification gate for unified DSV4.1 A5 JIT cache tarball."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+REQUIRED_DG_FAMILIES = {
+    "bf16_gemm",
+    "fp8_gemm",
+    "v41f_wv_o_proj",
+    "mega_mhc",
+    "mega_gate",
+    "mega_moe",
+    "paged_mqa_logits",
+    "paged_mqa_logits_metadata",
+    "paged_sparse_mqa_logits",
+    "paged_sparse_mqa_prepare",
+}
+
+
+def verify_tarball(tarball: Path, *, run_dg_scan: bool) -> None:
+    if not tarball.is_file():
+        raise FileNotFoundError(f"Cache tarball not found: {tarball}")
+
+    with tempfile.TemporaryDirectory(prefix="verify-cache-") as tmp:
+        root = Path(tmp)
+        with tarfile.open(tarball, "r:gz") as tf:
+            tf.extractall(root, filter="data")
+
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        counts = manifest["counts"]
+        print(f"Bundle tag: {manifest['release_tag']}, counts: {counts}", flush=True)
+
+        # 1. DeepGEMM cache check (all 10 families + EP8/16/32/64/128 coverage)
+        dg_manifest = json.loads((root / "dg_jit/manifest.json").read_text(encoding="utf-8"))
+        dg_committed = sorted((root / "dg_jit/cache").glob("*/.committed"))
+        assert len(dg_committed) == counts["dg_jit"] and len(dg_committed) > 0
+        families = {p.parent.name.split(".", 1)[0] for p in dg_committed}
+        missing_fam = REQUIRED_DG_FAMILIES - families
+        assert not missing_fam, f"Missing DeepGEMM families: {missing_fam}"
+        assert set(dg_manifest.get("covered_ep_sizes", [])) >= {8, 16, 32, 64, 128}
+        for p in dg_committed:
+            ko = p.parent / "kernel.o"
+            assert ko.is_file() and ko.stat().st_size > 0, f"Invalid {ko}"
+
+        # 2. TileLang cache check
+        aibins = sorted((root / "tilelang").glob("*/ascend-binaries/*/*.aibin"))
+        assert len(aibins) == counts["tilelang"] and len(aibins) > 0
+        for ab in aibins:
+            assert ab.stat().st_size > 0, f"Empty {ab}"
+
+        # 3. DeepEP cache check
+        ep_committed = sorted((root / "ep_jit/cache").glob("*/.committed"))
+        assert len(ep_committed) == counts["ep_jit"] and len(ep_committed) > 0
+        for p in ep_committed:
+            ko = p.parent / "kernel.o"
+            assert ko.is_file() and ko.stat().st_size > 0, f"Invalid {ko}"
+
+        # 4. Optional pure-CPU cache-only scan for DeepGEMM projections & LMHead
+        if run_dg_scan:
+            precompile = Path(__file__).resolve().parent.parent / "build" / "precompile_deepgemm.py"
+            env = os.environ.copy()
+            env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+            subprocess.run(
+                [sys.executable, str(precompile), "--cache-dir", str(root / "dg_jit"), "--verify-only"],
+                env=env,
+                check=True,
+            )
+
+    print(f"[PASS] Unified JIT cache {tarball.name} verified cleanly!", flush=True)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("tarball", type=Path)
+    p.add_argument("--no-dg-scan", action="store_true")
+    args = p.parse_args()
+    verify_tarball(args.tarball.resolve(), run_dg_scan=not args.no_dg_scan)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

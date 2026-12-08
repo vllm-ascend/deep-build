@@ -1,0 +1,76 @@
+{
+  "release_tag": "public-release-26-12-a5-cann9.3.0",
+  "target": {
+    "hardware": "Ascend950DT",
+    "soc_name": "Ascend950DT_9582",
+    "npu_arch": "dav-3510",
+    "npu_arch_num": 3510,
+    "num_aicore_cores": 32,
+    "num_vec_cores": 64,
+    "cann": "9.3.0",
+    "python": "3.12",
+    "torch": "2.13.0",
+    "tilelang": "0.1.15",
+    "manylinux_plat": "manylinux_2_34_aarch64",
+    "max_glibc": "2.34",
+    "max_glibcxx": "3.4.29"
+  },
+  "model_profile": {
+    "name": "DeepSeek-V4.1-Flash",
+    "prefill_ep_sizes": [8],
+    "decode_ep_sizes": [8, 16, 32, 64, 128]
+  },
+  "packages": {
+    "deep-gemm-ascend": {
+      "import_name": "deep_gemm",
+      "base_version": "0.1.6",
+      "repo": "https://github.com/deepseek-ai/DeepGEMM-Ascend.git",
+      "commit": "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7",
+      "submodules": ["third-party/deep-jit", "third-party/magic_enum"],
+      "patches": [
+        "gemm_syrk_compat.h",
+        "projection_cache.patch",
+        "deepgemm_offline_target.patch"
+      ]
+    },
+    "deep-ep-ascend": {
+      "import_name": "deep_ep",
+      "base_version": "1.1.0",
+      "repo": "https://github.com/deepseek-ai/DeepEP-Ascend.git",
+      "commit": "a161447ba0baa06731397443d419166f88d31e97",
+      "submodules": ["third-party/deep_jit"],
+      "patches": [
+        "torch_npu_capture_compat.h",
+        "deepep_offline_target.patch"
+      ]
+    },
+    "deep-select-ascend": {
+      "import_name": "deep_select",
+      "base_version": "1.0.0",
+      "repo": "https://github.com/deepseek-ai/DeepSelect.git",
+      "commit": "bfa4507d935f17ebfc3d0f00ff7d3c9a4d0e5c18",
+      "submodules": [],
+      "patches": [
+        "deepselect_host_compat.patch"
+      ]
+    },
+    "flash-mla-ascend": {
+      "import_name": "flash_mla_ascend",
+      "base_version": "0.1.0",
+      "repo": "https://github.com/deepseek-ai/FlashMLA.git",
+      "commit": "bfba1fdfafc28fd9eb9b8e91319033976339940c",
+      "submodules": [],
+      "deepinfer_repo": "https://github.com/deepseek-ai/DeepInfer.git",
+      "deepinfer_commit": "d585e6542c0571176272d703f03c4807ae901284",
+      "patches": []
+    },
+    "tile-kernels": {
+      "import_name": "tile_kernels",
+      "base_version": "2.2.0",
+      "repo": "https://github.com/deepseek-ai/TileKernels.git",
+      "commit": "370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18",
+      "submodules": [],
+      "patches": []
+    }
+  }
+}

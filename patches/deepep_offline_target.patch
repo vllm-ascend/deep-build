@@ -1,0 +1,157 @@
+diff --git a/csrc/kernels/comm/barrier.hpp b/csrc/kernels/comm/barrier.hpp
+index 851c65a..b89248b 100644
+--- a/csrc/kernels/comm/barrier.hpp
++++ b/csrc/kernels/comm/barrier.hpp
+@@ -35,4 +35,27 @@ static void __instantiate_kernel() {{
+                 barrier_signals, local_base, device_context, rank_idx);
+ }
+ 
++
++static void compile_barrier_offline(
++    const int& num_ranks, const int& num_scaleup_ranks,
++    const int& num_scaleup_jetties, const int& num_scaleout_jetties,
++    const bool& sequential, const int64_t& num_timeout_cycles,
++    const bool& wait_completion) {
++    EP_HOST_ASSERT(num_ranks > 0 and num_scaleup_ranks > 0 and num_ranks % num_scaleup_ranks == 0);
++    const auto num_scaleout_ranks = num_ranks / num_scaleup_ranks;
++    const bool parallel = not sequential and num_scaleup_ranks > 1 and num_scaleout_ranks > 1;
++    auto num_blocks = math::max(num_scaleup_jetties, num_scaleout_jetties + (parallel ? 1 : 0));
++    num_blocks = math::max(1, math::min(num_blocks, runtime->get_num_vec_cores()));
++    (void)jit->compile("barrier", std::format(R"(
++#include <deep_ep/impls/comm/barrier.hpp>
++
++using namespace deep_ep;
++
++static void __instantiate_kernel() {{
++    auto ptr = reinterpret_cast<void*>(&barrier_impl<{}, {}, {}, {}, {}, {}, {}, {}>);
++}}
++)", num_ranks, num_scaleup_ranks, num_blocks, num_scaleup_jetties, num_scaleout_jetties,
++        num_timeout_cycles, sequential, wait_completion));
++}
++
+ }  // namespace deep_ep
+diff --git a/csrc/kernels/engram/engram.hpp b/csrc/kernels/engram/engram.hpp
+index 03f39f4..c032fa9 100644
+--- a/csrc/kernels/engram/engram.hpp
++++ b/csrc/kernels/engram/engram.hpp
+@@ -61,4 +61,37 @@ static void __instantiate_kernel() {{
+         num_tokens, rank_idx);
+ }
+ 
++
++static void compile_engram_fetch_offline(
++    const std::vector<int>& num_entries_per_layer,
++    const int& num_scaleup_ranks, const int& num_hidden_bytes,
++    const int& num_sf_packs, const int& num_entries_per_token,
++    const int& num_max_tokens, const int& num_ub_bytes, const int& num_vec_cores) {
++    EP_HOST_ASSERT(num_ub_bytes > 0 and num_vec_cores > 0 and num_hidden_bytes > 0);
++    EP_HOST_ASSERT(num_scaleup_ranks > 0 and num_entries_per_token > 0 and num_max_tokens > 0);
++
++    const auto num_stage_bytes = math::align(num_hidden_bytes, kNumUbAlignmentBytes) +
++                                 math::align<int>(num_sf_packs * sizeof(sf_pack_t), kNumUbAlignmentBytes);
++    EP_HOST_ASSERT(num_stage_bytes > 0);
++    const auto num_mte_stages = std::min(8, num_ub_bytes / num_stage_bytes);
++    EP_HOST_ASSERT(num_mte_stages > 0);
++
++    std::vector<std::string> num_entries_per_layer_strings;
++    num_entries_per_layer_strings.reserve(num_entries_per_layer.size());
++    for (const auto& num_entries: num_entries_per_layer)
++        num_entries_per_layer_strings.emplace_back(std::to_string(num_entries));
++
++    (void)jit->compile("engram_fetch", std::format(R"(
++#include <deep_ep/impls/engram/engram_fetch.hpp>
++
++using namespace deep_ep;
++
++static void __instantiate_kernel() {{
++    auto ptr = reinterpret_cast<void*>(&engram_fetch_impl<{}, {}, {}, {}, {}, {}, {}, {}>);
++}}
++)", num_scaleup_ranks, num_hidden_bytes, num_sf_packs,
++        num_entries_per_token, num_max_tokens, num_vec_cores,
++        num_mte_stages, deep_jit::str::join(num_entries_per_layer_strings, ", ")));
++}
++
+ }  // namespace deep_ep
+diff --git a/csrc/python_api.cpp b/csrc/python_api.cpp
+index f16fee6..5491f41 100644
+--- a/csrc/python_api.cpp
++++ b/csrc/python_api.cpp
+@@ -79,4 +79,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     m.def("get_num_rdma_alignment", []() {
+         return kNumRDMAAlignmentBytes;
+     });
++    m.def("compile_engram_fetch_offline", &compile_engram_fetch_offline,
++          py::arg("num_entries_per_layer"), py::arg("num_scaleup_ranks"),
++          py::arg("num_hidden_bytes"), py::arg("num_sf_packs"),
++          py::arg("num_entries_per_token"), py::arg("num_max_tokens"),
++          py::arg("num_ub_bytes") = 248 * 1024, py::arg("num_vec_cores") = 64);
++    m.def("compile_barrier_offline", &compile_barrier_offline,
++          py::arg("num_ranks"), py::arg("num_scaleup_ranks"),
++          py::arg("num_scaleup_jetties") = 64, py::arg("num_scaleout_jetties") = 0,
++          py::arg("sequential") = true, py::arg("num_timeout_cycles") = 100000000000LL,
++          py::arg("wait_completion") = false);
+ }
+diff --git a/csrc/runtime/jit.hpp b/csrc/runtime/jit.hpp
+index 1698482..ba0d610 100644
+--- a/csrc/runtime/jit.hpp
++++ b/csrc/runtime/jit.hpp
+@@ -113,6 +113,22 @@ inline void register_apis(pybind11::module_& m) {
+     m.def("init_jit", [](const std::string& library_root_path) -> void {
+         deep_ep::init_jit(library_root_path);
+     });
++    m.def("set_offline_device", [](const std::string& soc_name, int64_t npu_arch, int64_t num_aicore_cores,
++                                   int64_t num_vec_cores, int64_t num_ubuf_bytes) {
++        deep_jit::ascend::DeviceProperties prop{};
++        prop.soc_name = soc_name;
++        prop.npu_arch = npu_arch;
++        prop.num_aicore_cores = num_aicore_cores;
++        prop.num_cube_cores = num_aicore_cores;
++        prop.num_vec_cores = num_vec_cores;
++        prop.num_ubuf_bytes_per_vec_core = num_ubuf_bytes;
++        deep_jit::ascend::Device::set_offline_prop(std::move(prop));
++    }, pybind11::arg("soc_name") = "Ascend950DT_9582", pybind11::arg("npu_arch") = 3510,
++       pybind11::arg("num_aicore_cores") = 32, pybind11::arg("num_vec_cores") = 64,
++       pybind11::arg("num_ubuf_bytes") = 248 * 1024);
++    m.def("clear_offline_device", []() {
++        deep_jit::ascend::Device::clear_offline_prop();
++    });
+ }
+ 
+ }  // namespace config
+diff --git a/third-party/deep_jit/include/deep_jit/backend/ascend/device.hpp b/third-party/deep_jit/include/deep_jit/backend/ascend/device.hpp
+index 67c1627..41914a2 100644
+--- a/third-party/deep_jit/include/deep_jit/backend/ascend/device.hpp
++++ b/third-party/deep_jit/include/deep_jit/backend/ascend/device.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ 
+ #include <deep_jit/backend/ascend/driver.hpp>
+@@ -25,10 +26,24 @@ struct DeviceProperties {
+ class Device {
+     DeviceProperties prop{};
+     bool initialized = false;
++    inline static std::optional<DeviceProperties> offline_prop = std::nullopt;
+ 
+ public:
++    static void set_offline_prop(DeviceProperties new_prop) {
++        offline_prop = std::move(new_prop);
++    }
++
++    static void clear_offline_prop() {
++        offline_prop.reset();
++    }
++
+     const DeviceProperties& get_prop() {
+         if (not initialized) {
++            if (offline_prop.has_value()) {
++                prop = *offline_prop;
++                initialized = true;
++                return prop;
++            }
+             int device_index = 0;
+             DJ_ACL_CHECK(driver::lazy_aclrtGetDevice(&device_index));
+             const char* soc_name = driver::lazy_aclrtGetSocName();

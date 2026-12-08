@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Shared ABI-safe build helpers for Ascend 950 (A5) deep-series wheels."""
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sysconfig
+import tempfile
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = REPO_ROOT / "manifest.json"
+
+# Host runtime libraries provided by PyTorch / torch_npu / CANN that must NEVER
+# be vendored into wheels.
+AUDITWHEEL_EXCLUDES = (
+    "libtorch.so",
+    "libtorch_cpu.so",
+    "libtorch_python.so",
+    "libtorch_npu.so",
+    "libc10.so",
+    "libshm.so",
+    "libascendcl.so",
+    "libnnopbase.so",
+    "libopapi.so",
+    "libhccl.so",
+    "libhccl_fwk.so",
+    "libhcomm.so",
+    "libtopoaddrinfo.so",
+    "libascend_hal.so",
+    "libruntime.so",
+    "libge_common.so",
+    "libmsprofiler.so",
+    "libprofapi.so",
+    "libacl_op_compiler.so",
+    "libaclnn_*.so",
+    "liberror_manager.so",
+    "libunified_dlog.so",
+    "libmmpa.so",
+    "libascend_dump.so",
+    "libc_sec.so",
+    "libascend_protobuf.so*",
+)
+
+
+def load_manifest(path: Path = MANIFEST_PATH) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def format_version(base_version: str, commit: str, patch_rev: str = "") -> str:
+    """Return PEP 440 version aligned with upstream `<semver>+<7-char-sha>` convention."""
+    local = commit[:7]
+    if patch_rev:
+        local = f"{local}.{patch_rev}"
+    return f"{base_version}+{local}"
+
+
+def cann_home() -> Path:
+    for var in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME"):
+        val = os.environ.get(var)
+        if val and Path(val).is_dir():
+            return Path(val).resolve()
+    for candidate in ("/usr/local/Ascend/ascend-toolkit/latest", "/usr/local/Ascend/cann"):
+        if Path(candidate).is_dir():
+            return Path(candidate).resolve()
+    raise RuntimeError("CANN toolkit not found; source set_env.sh first.")
+
+
+def select_cxx20_compiler(cann: Path) -> tuple[str, bool]:
+    """Return (cxx_path, is_hcc_cross_toolchain)."""
+    if env_cxx := os.environ.get("CXX"):
+        sdk_cxx = cann / "tools/hcc/bin/aarch64-target-linux-gnu-g++"
+        is_hcc = sdk_cxx.is_file() and Path(env_cxx).resolve() == sdk_cxx.resolve()
+        return env_cxx, is_hcc
+
+    sdk_cxx = cann / "tools/hcc/bin/aarch64-target-linux-gnu-g++"
+    for candidate in (
+        Path("/opt/openEuler/gcc-toolset-14/root/usr/bin/g++"),
+        Path("/opt/rh/gcc-toolset-14/root/usr/bin/g++"),
+        Path("/opt/rh/gcc-toolset-13/root/usr/bin/g++"),
+    ):
+        if candidate.is_file():
+            return str(candidate), False
+
+    for name in ("g++-14", "g++-13"):
+        if found := shutil.which(name):
+            return found, False
+
+    if platform.machine() == "aarch64" and sdk_cxx.is_file():
+        return str(sdk_cxx), True
+
+    return shutil.which("g++") or "g++", False
+
+
+def base_abi_env(cann: Path) -> dict[str, str]:
+    """Build environment with private static libstdc++ and clean C++20 settings."""
+    env = os.environ.copy()
+    cxx, is_hcc = select_cxx20_compiler(cann)
+    env["CXX"] = cxx
+    if is_hcc:
+        cc = str(Path(cxx).with_name("aarch64-target-linux-gnu-gcc"))
+        if Path(cc).is_file():
+            env["CC"] = cc
+        multiarch = sysconfig.get_config_var("MULTIARCH") or ""
+        host_lib = Path("/usr/lib") / multiarch
+        if not (host_lib / "libdw.so").is_file() and not (host_lib / "libdw.so.1").is_file():
+            host_lib = Path("/usr/lib64")
+        env["CPPFLAGS"] = f'{env.get("CPPFLAGS", "")} -idirafter /usr/include'.strip()
+        env["CFLAGS"] = f'{env.get("CFLAGS", "")} -idirafter /usr/include'.strip()
+        hcc_lib = cann / "tools/hcc/aarch64-target-linux-gnu/lib64"
+        env["LD_LIBRARY_PATH"] = f"{hcc_lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        extra_ld = f"-L{host_lib}"
+    else:
+        extra_ld = ""
+
+    static_flags = "-static-libstdc++ -static-libgcc -Wl,--exclude-libs,libstdc++.a -Wl,--exclude-libs,libgcc.a"
+    env["LDFLAGS"] = f'{env.get("LDFLAGS", "")} {extra_ld} {static_flags}'.strip()
+    env.setdefault("MAX_JOBS", str(min(os.cpu_count() or 4, 16)))
+    return env
+
+
+def replace_exact(text: str, old: str, new: str, *, context: str = "") -> str:
+    """Replace `old` with `new`, requiring exactly one occurrence so anchor drift fails fast."""
+    count = text.count(old)
+    if count != 1:
+        label = f" ({context})" if context else ""
+        raise RuntimeError(f"Expected exactly 1 occurrence of anchor{label}, found {count}: {old!r}")
+    return text.replace(old, new, 1)
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    print("+", " ".join(str(x) for x in cmd), flush=True)
+    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+
+
+def detect_default_plat() -> str:
+    """Detect manylinux platform matching the build container's glibc version."""
+    out = subprocess.check_output(["ldd", "--version"], text=True).splitlines()[0]
+    m = re.search(r"(\d+)\.(\d+)\s*$", out)
+    if m:
+        return f"manylinux_{m.group(1)}_{m.group(2)}_aarch64"
+    return "manylinux_2_34_aarch64"
+
+
+def strip_absolute_rpaths(wheel_path: Path) -> Path:
+    """Remove build-machine absolute RPATH/RUNPATH entries while preserving $ORIGIN entries."""
+    patchelf = shutil.which("patchelf")
+    if not patchelf:
+        return wheel_path
+
+    norpath_dir = wheel_path.parent / "norpath"
+    norpath_dir.mkdir(exist_ok=True)
+    stripped = norpath_dir / wheel_path.name
+    with tempfile.TemporaryDirectory(prefix="strip-rpath-") as tmp:
+        tmp_dir = Path(tmp)
+        with ZipFile(wheel_path, "r") as zin, ZipFile(stripped, "w", compression=ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                data = zin.read(info.filename)
+                if info.filename.endswith(".so") or ".so." in Path(info.filename).name:
+                    so_tmp = tmp_dir / Path(info.filename).name
+                    so_tmp.write_bytes(data)
+                    cur = subprocess.check_output([patchelf, "--print-rpath", str(so_tmp)], text=True).strip()
+                    rel_entries = [e for e in cur.split(":") if e.startswith("$ORIGIN")]
+                    if rel_entries:
+                        run([patchelf, "--set-rpath", ":".join(rel_entries), str(so_tmp)])
+                    elif cur:
+                        run([patchelf, "--remove-rpath", str(so_tmp)])
+                    data = so_tmp.read_bytes()
+                zout.writestr(info, data)
+    return stripped
+
+
+def repair_wheel(wheel_path: Path, out_dir: Path, *, plat: str = "auto") -> Path:
+    """Repair a native wheel with auditwheel (vendoring libdw/libelf, excluding torch/CANN)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if plat == "auto":
+        plat = detect_default_plat()
+    if shutil.which("auditwheel") is None:
+        raise RuntimeError("auditwheel is required to produce ABI-verified manylinux wheels")
+
+    wheel_path = strip_absolute_rpaths(wheel_path)
+
+    import torch
+    import torch_npu
+
+    cann = cann_home()
+    extra_ld = [
+        str(Path(torch.__file__).resolve().parent / "lib"),
+        str(Path(torch_npu.__file__).resolve().parent / "lib"),
+        str(cann / "lib64"),
+        str(cann / "aarch64-linux" / "lib64"),
+    ]
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = ":".join([*extra_ld, env.get("LD_LIBRARY_PATH", "")]).rstrip(":")
+
+    cmd = ["auditwheel", "repair", "--plat", plat, "-w", str(out_dir)]
+    for lib in AUDITWHEEL_EXCLUDES:
+        cmd.extend(["--exclude", lib])
+    cmd.append(str(wheel_path))
+    run(cmd, env=env)
+
+    repaired = sorted(out_dir.glob(f"{wheel_path.name.split('-')[0]}-*.whl"), key=lambda p: p.stat().st_mtime)
+    if not repaired:
+        raise RuntimeError(f"auditwheel produced no output wheel for {wheel_path}")
+    return repaired[-1]
+
+
+def build_info_text(
+    *,
+    name: str,
+    version: str,
+    release_tag: str,
+    upstream_repo: str,
+    upstream_commit: str,
+    patches: list[str],
+) -> str:
+    import torch
+    import torch_npu
+
+    cann = cann_home()
+    bisheng_ver = subprocess.check_output(["bisheng", "--version"], text=True).strip().splitlines()[0]
+    return (
+        '"""Build metadata for ABI and provenance diagnostics."""\n\n'
+        f"PACKAGE = {name!r}\n"
+        f"VERSION = {version!r}\n"
+        f"RELEASE_TAG = {release_tag!r}\n"
+        f"UPSTREAM_REPO = {upstream_repo!r}\n"
+        f"UPSTREAM_COMMIT = {upstream_commit!r}\n"
+        f"PATCHES = {patches!r}\n"
+        f"TORCH_VERSION = {torch.__version__!r}\n"
+        f"TORCH_CXX11_ABI = {bool(torch.compiled_with_cxx11_abi())!r}\n"
+        f"TORCH_NPU_VERSION = {torch_npu.__version__!r}\n"
+        f"CANN_HOME = {str(cann)!r}\n"
+        f"BISHENG_VERSION = {bisheng_ver!r}\n"
+    )
