@@ -185,3 +185,64 @@ def test_existing_object_action_rejects_unverifiable_object() -> None:
 def test_existing_object_action_overwrite_always_uploads() -> None:
     head = _fake_head(("content-length", "1"), ("x-obs-meta-sha256", "abc"))
     assert publish_obs.existing_object_action(head, 321, "def", overwrite=True) == "upload"
+
+
+def _install_fake_obs(monkeypatch, dist: Path, *, put_status: int = 200, put_error: str = "") -> dict:
+    """Replace the lazily imported OBS SDK with a recording fake."""
+    import types
+
+    calls: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            calls["init"] = kwargs
+
+        def headObject(self, bucket, key):
+            return types.SimpleNamespace(status=404, header=[])
+
+        def putFile(self, *args, **kwargs):
+            calls["args"] = args
+            calls["kwargs"] = kwargs
+            return types.SimpleNamespace(status=put_status, errorMessage=put_error)
+
+        def close(self):
+            calls["closed"] = True
+
+    fake_obs = types.ModuleType("obs")
+    fake_obs.ObsClient = FakeClient
+    monkeypatch.setitem(sys.modules, "obs", fake_obs)
+    monkeypatch.setenv("OBS_ACCESS_KEY_ID", "ak")
+    monkeypatch.setenv("OBS_SECRET_ACCESS_KEY", "sk")
+    for name in ("OBS_BUCKET", "OBS_ENDPOINT", "OBS_PYPI_PREFIX"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "argv", ["publish_obs.py", "--dist", str(dist)])
+    return calls
+
+
+def test_put_file_uses_the_sdk_single_request_signature(monkeypatch, tmp_path: Path) -> None:
+    wheel = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.beta.2-cp312-cp312-manylinux_2_35_aarch64.whl"
+    wheel.write_bytes(b"wheel")
+    calls = _install_fake_obs(monkeypatch, tmp_path)
+
+    assert publish_obs.main() == 0
+    assert calls["args"] == (
+        publish_obs.DEFAULT_BUCKET,
+        f"pypi/packages/ascend/repos/pypi/deep-gemm-ascend/{wheel.name}",
+        str(wheel),
+    )
+    kwargs = calls["kwargs"]
+    assert kwargs["metadata"]["sha256"] == hashlib.sha256(b"wheel").hexdigest()
+    # The Python SDK's putFile has no partSize/taskNum parameters; passing them
+    # raises TypeError before the upload starts.
+    assert "partSize" not in kwargs
+    assert "taskNum" not in kwargs
+    assert calls["closed"] is True
+
+
+def test_put_file_failure_raises(monkeypatch, tmp_path: Path) -> None:
+    wheel = tmp_path / "tile_kernels-2.2.0+g370fc7f.cann9.3.0.beta.2-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    _install_fake_obs(monkeypatch, tmp_path, put_status=500, put_error="boom")
+
+    with pytest.raises(SystemExit, match="Upload failed"):
+        publish_obs.main()

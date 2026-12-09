@@ -135,8 +135,6 @@ def main() -> int:
     parser.add_argument("--prefix", default=env_or("OBS_PYPI_PREFIX", DEFAULT_PREFIX))
     parser.add_argument("--dry-run", action="store_true", help="Print the upload plan without contacting OBS")
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing object whose content differs")
-    parser.add_argument("--part-size-mb", type=int, default=20)
-    parser.add_argument("--tasks", type=int, default=8)
     args = parser.parse_args()
 
     dist = args.dist.resolve()
@@ -172,13 +170,13 @@ def main() -> int:
                 print(f"skip (exists, identical sha256): {key}")
                 skipped += 1
                 continue
+            # The Python SDK's putFile is a single PUT (no partSize/taskNum).
+            # The largest wheel here is far below OBS's 5 GB single-object limit.
             resp = client.putFile(
                 args.bucket,
                 key,
                 str(wheel),
                 metadata={"sha256": digest},
-                partSize=args.part_size_mb * 1024 * 1024,
-                taskNum=max(1, args.tasks),
             )
             if resp.status >= 300:
                 raise SystemExit(f"Upload failed for {key}: {resp.status} {resp.errorMessage}")

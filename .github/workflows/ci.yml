@@ -210,7 +210,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install OBS SDK
-        run: python3 -m pip install --quiet esdk-obs-python
+        # Pinned because the client API is not part of a compatibility guarantee.
+        run: python3 -m pip install --quiet "esdk-obs-python==3.26.6"
       - name: Upload wheels to OBS
         env:
           OBS_ACCESS_KEY_ID: ${{ secrets.OBS_ACCESS_KEY_ID }}
