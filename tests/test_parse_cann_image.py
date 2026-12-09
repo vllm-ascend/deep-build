@@ -74,28 +74,17 @@ def test_digest_is_stripped_before_parsing() -> None:
     assert baseline["image"] == ref
 
 
-def test_explicit_version_overrides_tag() -> None:
-    baseline = parse_cann_image.resolve(f"{IMAGE}:unparseable", version="9.4.0", build="20270101000000")
-    assert baseline["version"] == "9.4.0"
-    assert baseline["build"] == "20270101000000"
-    assert baseline["suffix"] == "cann9.4.0.20270101000000"
-
-
-def test_explicit_version_without_build_drops_timestamp() -> None:
-    baseline = parse_cann_image.resolve(f"{IMAGE}:unparseable", version="9.4.0")
-    assert baseline["build"] == ""
-    assert baseline["suffix"] == "cann9.4.0"
-
-
 @pytest.mark.parametrize("ref", [f"{IMAGE}:latest", f"{IMAGE}@sha256:9317491e", IMAGE])
 def test_unparseable_references_fail_loudly(ref: str) -> None:
     with pytest.raises(parse_cann_image.ImageTagError):
         parse_cann_image.resolve(ref)
 
 
-def test_build_requires_version() -> None:
-    with pytest.raises(parse_cann_image.ImageTagError):
-        parse_cann_image.resolve(f"{IMAGE}:latest", build="20270101000000")
+def test_cli_rejects_manual_version_override() -> None:
+    with pytest.raises(SystemExit):
+        parse_cann_image.main(["--image", f"{IMAGE}:latest", "--version", "9.4.0"])
+    with pytest.raises(SystemExit):
+        parse_cann_image.main(["--image", f"{IMAGE}:latest", "--build", "20270101000000"])
 
 
 def test_github_env_output(tmp_path) -> None:

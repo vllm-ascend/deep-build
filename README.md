@@ -109,10 +109,10 @@ lacks the required C++20 support; `build/common.py` selects it ahead of the CANN
 `hcc` cross toolchain.
 
 The default image is
-`swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3`:
-the tag stays parseable while the digest keeps the pull reproducible. Override it
-with the `build_image` dispatch input or the `DEEP_BUILD_IMAGE` repository
-variable.
+`swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12`.
+Override it with the `build_image` dispatch input. A trailing `@sha256:...`
+digest is optional and pins the pull to the exact manifest, but the tag must
+stay parseable.
 
 Before the build, `scripts/parse_cann_image.py` derives the wheel version suffix
 from the image tag:
@@ -127,8 +127,8 @@ The resolved `DEEP_CANN_VERSION` / `DEEP_CANN_BUILD` / `DEEP_CANN_IMAGE` are
 passed into the container and take precedence over `manifest.json` (which stays
 as the local-build fallback). Changing the image tag therefore updates the
 version suffix automatically; an unparseable reference (`latest`, tagless or
-digest-only) fails the job unless `cann_version` (and optionally `cann_build`)
-is supplied explicitly. The same values are embedded in each wheel's
+digest-only) fails the job, because both the version and the optional build
+timestamp must come from the tag. The same values are embedded in each wheel's
 `_build_info.py` and in the JIT cache manifest for provenance.
 
 ### Building a subset of the packages

@@ -34,14 +34,20 @@ def test_script_supports_ubuntu_apt_images() -> None:
 
 def test_workflow_uses_swr_ubuntu_cann_image() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
-    # Tag is kept parseable (it drives the wheel version suffix) and the digest
-    # keeps the pull reproducible.
+    # The tag drives the wheel version suffix and is the default image.
     assert (
         "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:"
-        "9.3.0_20261203200000-950-ubuntu22.04-py3.12@sha256:"
-        "9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3"
+        "9.3.0_20261203200000-950-ubuntu22.04-py3.12"
     ) in text
     assert "scripts/parse_cann_image.py" in text
+    # The tag is the only source: no manual version/build inputs.
+    assert "cann_version" not in text
+    assert "cann_build" not in text
+    assert "INPUT_CANN_VERSION" not in text
+    assert "INPUT_CANN_BUILD" not in text
+    assert (
+        'python3 scripts/parse_cann_image.py --image "$BUILD_IMAGE" --github-env "$GITHUB_ENV"' in text
+    )
     # The parsed baseline must reach the container.
     for var in ("DEEP_CANN_VERSION", "DEEP_CANN_BUILD", "DEEP_CANN_IMAGE"):
         assert f"-e {var}=" in text

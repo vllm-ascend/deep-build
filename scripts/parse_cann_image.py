@@ -36,7 +36,7 @@ def image_tag(image: str) -> str:
     ref = image.split("@", 1)[0]
     name = ref.rsplit("/", 1)[-1]
     if ":" not in name:
-        raise ImageTagError(f"image {image!r} has no tag; pass a tag or explicit --version/--build")
+        raise ImageTagError(f"image {image!r} has no tag; use a tagged image reference")
     tag = name.rsplit(":", 1)[1]
     if not tag:
         raise ImageTagError(f"image {image!r} has an empty tag")
@@ -71,22 +71,16 @@ def make_suffix(version: str, build: str = "") -> str:
     return f"{suffix}.{build}" if build else suffix
 
 
-def resolve(image: str, version: str = "", build: str = "") -> dict[str, str]:
-    """Resolve the CANN baseline from explicit values or the image tag."""
-    if version:
-        baseline = {
-            "version": version,
-            "build": build,
-            "arch": "",
-            "python": "",
-        }
-    elif build:
-        raise ImageTagError("--build requires --version")
-    else:
-        baseline = parse_tag(image_tag(image))
-        baseline["image"] = image
+def resolve(image: str) -> dict[str, str]:
+    """Resolve the CANN baseline from the image tag.
+
+    The tag is the single source of truth: the version and optional build
+    timestamp are never taken from manual inputs, so a wheel can always be
+    traced back to the image it was built in.
+    """
+    baseline = parse_tag(image_tag(image))
+    baseline["image"] = image
     baseline["suffix"] = make_suffix(baseline["version"], baseline["build"])
-    baseline.setdefault("image", image)
     return baseline
 
 
@@ -105,13 +99,11 @@ def write_github_env(path: Path, baseline: dict[str, str]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--image", required=True, help="Full CANN image reference used for the build")
-    parser.add_argument("--version", default="", help="Explicit CANN version (for digest-only image references)")
-    parser.add_argument("--build", default="", help="Explicit CANN build timestamp (requires --version)")
     parser.add_argument("--github-env", type=Path, default=None, help="Append DEEP_CANN_* variables to this file")
     args = parser.parse_args(argv)
 
     try:
-        baseline = resolve(args.image, args.version, args.build)
+        baseline = resolve(args.image)
     except ImageTagError as exc:
         parser.exit(2, f"error: {exc}\n")
 

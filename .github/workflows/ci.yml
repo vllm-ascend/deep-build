@@ -11,17 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       build_image:
-        description: "Base image with CANN (Ubuntu 22.04, Python 3.12). The tag is parsed for the wheel version suffix; a trailing @sha256 digest is allowed. Leave empty to use vars.DEEP_BUILD_IMAGE or the default SWR image."
+        description: "Base image with CANN (Ubuntu 22.04, Python 3.12). Its tag is parsed for the wheel version suffix; a trailing @sha256 digest is optional. Defaults to the SWR cn-north-12 image."
         required: false
-        default: ""
-      cann_version:
-        description: "Explicit CANN version (only needed for digest-only or unparseable image references)"
-        required: false
-        default: ""
-      cann_build:
-        description: "Explicit CANN build timestamp (requires cann_version)"
-        required: false
-        default: ""
+        default: "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12"
       publish_obs:
         description: "Also publish the built wheels to Huawei OBS"
         type: boolean
@@ -68,25 +60,14 @@ jobs:
     permissions:
       contents: write
     env:
-      # Tag kept for automatic CANN version/build parsing; the digest keeps the
-      # pull reproducible. Updating this tag (or DEEP_BUILD_IMAGE) changes the
-      # wheel version suffix without touching manifest.json.
-      BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE || 'swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3' }}
+      # The tag is the single source for the wheel version suffix. The inputs
+      # context is empty for push events, so repeat the default reference as a
+      # fallback. A trailing @sha256 digest may be appended to pin the pull.
+      BUILD_IMAGE: ${{ inputs.build_image || 'swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12' }}
     steps:
       - uses: actions/checkout@v4
       - name: Derive CANN baseline from image tag
-        env:
-          INPUT_CANN_VERSION: ${{ inputs.cann_version }}
-          INPUT_CANN_BUILD: ${{ inputs.cann_build }}
-        run: |
-          args=(--image "$BUILD_IMAGE" --github-env "$GITHUB_ENV")
-          if [ -n "${INPUT_CANN_VERSION}" ]; then
-            args+=(--version "$INPUT_CANN_VERSION")
-          fi
-          if [ -n "${INPUT_CANN_BUILD}" ]; then
-            args+=(--build "$INPUT_CANN_BUILD")
-          fi
-          python3 scripts/parse_cann_image.py "${args[@]}"
+        run: python3 scripts/parse_cann_image.py --image "$BUILD_IMAGE" --github-env "$GITHUB_ENV"
       # The CANN image is ~6.4 GB compressed (~15 GB unpacked). Removing the
       # preinstalled SDKs/toolcache frees ~30 GB so the pull and build fit.
       - name: Free up disk space
