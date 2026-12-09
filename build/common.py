@@ -51,11 +51,38 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def cann_baseline(manifest: dict) -> tuple[str, str]:
+    """Return ``(version, build)`` for the effective CANN baseline.
+
+    CI passes ``DEEP_CANN_VERSION`` / ``DEEP_CANN_BUILD`` parsed from the image
+    tag; the checked-in manifest is only the fallback for local builds. An
+    explicitly empty ``DEEP_CANN_BUILD`` means "formal release without a build
+    timestamp", so presence (not truthiness) decides whether it overrides.
+    """
+    target = manifest["target"]
+    version = os.environ.get("DEEP_CANN_VERSION") or target["cann"]
+    if "DEEP_CANN_BUILD" in os.environ:
+        build = os.environ["DEEP_CANN_BUILD"]
+    else:
+        build = target.get("cann_build") or ""
+    return version, build
+
+
+def normalize_cann_component(value: str) -> str:
+    """Normalize an image-tag version segment to its PEP 440 local form."""
+    return value.replace("-", ".").replace("_", ".").lower()
+
+
 def cann_suffix(manifest: dict) -> str:
     """Return the PEP 440 local suffix identifying the CANN baseline, e.g. `cann9.3.0.20261203200000`."""
-    target = manifest["target"]
-    build = target.get("cann_build")
-    return f"cann{target['cann']}.{build}" if build else f"cann{target['cann']}"
+    version, build = cann_baseline(manifest)
+    suffix = f"cann{normalize_cann_component(version)}"
+    return f"{suffix}.{build}" if build else suffix
+
+
+def cann_image() -> str:
+    """Return the CANN image reference recorded by CI, if any."""
+    return os.environ.get("DEEP_CANN_IMAGE", "")
 
 
 def tilelang_tag(manifest: dict) -> str:
@@ -255,6 +282,7 @@ def build_info_text(
 
     cann = cann_home()
     bisheng_ver = subprocess.check_output(["bisheng", "--version"], text=True).strip().splitlines()[0]
+    cann_version, cann_build = cann_baseline(load_manifest())
     return (
         '"""Build metadata for ABI and provenance diagnostics."""\n\n'
         f"PACKAGE = {name!r}\n"
@@ -266,6 +294,9 @@ def build_info_text(
         f"TORCH_VERSION = {torch.__version__!r}\n"
         f"TORCH_CXX11_ABI = {bool(torch.compiled_with_cxx11_abi())!r}\n"
         f"TORCH_NPU_VERSION = {torch_npu.__version__!r}\n"
+        f"CANN_VERSION = {cann_version!r}\n"
+        f"CANN_BUILD = {cann_build!r}\n"
+        f"CANN_IMAGE = {cann_image()!r}\n"
         f"CANN_HOME = {str(cann)!r}\n"
         f"BISHENG_VERSION = {bisheng_ver!r}\n"
     )

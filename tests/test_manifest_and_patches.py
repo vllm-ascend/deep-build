@@ -111,6 +111,46 @@ def test_manifest_cann_suffix_and_cache_version():
         )
 
 
+def test_injected_cann_baseline_overrides_manifest(monkeypatch):
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "build"))
+    from common import cache_version, cann_baseline, cann_image, cann_suffix, package_version
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setenv("DEEP_CANN_VERSION", "9.4.0-beta.2")
+    monkeypatch.setenv("DEEP_CANN_BUILD", "20270101000000")
+    monkeypatch.setenv("DEEP_CANN_IMAGE", "swr.example/cann:9.4.0-beta.2_20270101000000-950-ubuntu22.04-py3.12")
+
+    assert cann_baseline(manifest) == ("9.4.0-beta.2", "20270101000000")
+    assert cann_suffix(manifest) == "cann9.4.0.beta.2.20270101000000"
+    assert cann_image().endswith("9.4.0-beta.2_20270101000000-950-ubuntu22.04-py3.12")
+    assert cache_version(manifest) == "26.12.0+cann9.4.0.beta.2.20270101000000.tl0115"
+    assert (
+        package_version(manifest, "0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7")
+        == "0.1.6+gfd5d22d.cann9.4.0.beta.2.20270101000000"
+    )
+
+
+def test_injected_cann_without_build_drops_timestamp(monkeypatch):
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "build"))
+    from common import cann_baseline, cann_suffix
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+
+    # A formal release tag has no timestamp; the empty build must still override
+    # the manifest's night build instead of being ignored as falsy.
+    monkeypatch.setenv("DEEP_CANN_VERSION", "9.3.0-beta.2")
+    monkeypatch.delenv("DEEP_CANN_BUILD", raising=False)
+    monkeypatch.setenv("DEEP_CANN_BUILD", "")
+
+    assert cann_baseline(manifest) == ("9.3.0-beta.2", "")
+    assert cann_suffix(manifest) == "cann9.3.0.beta.2"
+
+
 def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
     import sys
     from zipfile import ZipFile

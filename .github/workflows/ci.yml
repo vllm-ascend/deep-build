@@ -11,7 +11,15 @@ on:
   workflow_dispatch:
     inputs:
       build_image:
-        description: "Base image with CANN 9.3.0 (Ubuntu 22.04, Python 3.12). Leave empty to use vars.DEEP_BUILD_IMAGE or the default SWR image."
+        description: "Base image with CANN (Ubuntu 22.04, Python 3.12). The tag is parsed for the wheel version suffix; a trailing @sha256 digest is allowed. Leave empty to use vars.DEEP_BUILD_IMAGE or the default SWR image."
+        required: false
+        default: ""
+      cann_version:
+        description: "Explicit CANN version (only needed for digest-only or unparseable image references)"
+        required: false
+        default: ""
+      cann_build:
+        description: "Explicit CANN build timestamp (requires cann_version)"
         required: false
         default: ""
       publish_obs:
@@ -45,7 +53,7 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --quiet pytest
       - name: Run L1 unit tests
-        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py
+        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py
 
   l2-l3-cpu-build:
     name: L2/L3 Pure-CPU Wheels & JIT Cache Build
@@ -60,13 +68,25 @@ jobs:
     permissions:
       contents: write
     env:
-      # Pinned by multi-arch index digest of
-      # swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12
-      # so a silent retag cannot change the build baseline. Override with the
-      # build_image input or the DEEP_BUILD_IMAGE repository variable.
-      BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE || 'swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3' }}
+      # Tag kept for automatic CANN version/build parsing; the digest keeps the
+      # pull reproducible. Updating this tag (or DEEP_BUILD_IMAGE) changes the
+      # wheel version suffix without touching manifest.json.
+      BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE || 'swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Derive CANN baseline from image tag
+        env:
+          INPUT_CANN_VERSION: ${{ inputs.cann_version }}
+          INPUT_CANN_BUILD: ${{ inputs.cann_build }}
+        run: |
+          args=(--image "$BUILD_IMAGE" --github-env "$GITHUB_ENV")
+          if [ -n "${INPUT_CANN_VERSION}" ]; then
+            args+=(--version "$INPUT_CANN_VERSION")
+          fi
+          if [ -n "${INPUT_CANN_BUILD}" ]; then
+            args+=(--build "$INPUT_CANN_BUILD")
+          fi
+          python3 scripts/parse_cann_image.py "${args[@]}"
       # The CANN image is ~6.4 GB compressed (~15 GB unpacked). Removing the
       # preinstalled SDKs/toolcache frees ~30 GB so the pull and build fit.
       - name: Free up disk space
@@ -103,6 +123,9 @@ jobs:
             -e MAX_JOBS=2 \
             -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
             -e PACKAGES="${{ inputs.packages }}" \
+            -e DEEP_CANN_VERSION="$DEEP_CANN_VERSION" \
+            -e DEEP_CANN_BUILD="$DEEP_CANN_BUILD" \
+            -e DEEP_CANN_IMAGE="$BUILD_IMAGE" \
             "$BUILD_IMAGE" \
             bash -c '
               # Vendor set_env.sh scripts are not `set -u` safe, so enable it
@@ -133,7 +156,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: deep-build-a5-cann9.3.0-20261203200000
+          name: deep-build-a5-cann
           path: dist/release/*
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/public-release-')
@@ -156,7 +179,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: deep-build-a5-cann9.3.0-20261203200000
+          name: deep-build-a5-cann
           path: dist/release
       - uses: actions/setup-python@v5
         with:

@@ -34,12 +34,23 @@ def test_script_supports_ubuntu_apt_images() -> None:
 
 def test_workflow_uses_swr_ubuntu_cann_image() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
-    # Digest-pinned to the 9.3.0 Ubuntu 22.04 image used by vllm-ascend A5.
+    # Tag is kept parseable (it drives the wheel version suffix) and the digest
+    # keeps the pull reproducible.
     assert (
-        "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:"
+        "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:"
+        "9.3.0_20261203200000-950-ubuntu22.04-py3.12@sha256:"
         "9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3"
     ) in text
-    assert "9.3.0_20261203200000-950-ubuntu22.04-py3.12" in text
+    assert "scripts/parse_cann_image.py" in text
+    # The parsed baseline must reach the container.
+    for var in ("DEEP_CANN_VERSION", "DEEP_CANN_BUILD", "DEEP_CANN_IMAGE"):
+        assert f"-e {var}=" in text
+
+
+def test_build_all_preflight_accepts_injected_cann_baseline() -> None:
+    text = BUILD_ALL.read_text(encoding="utf-8")
+    assert "DEEP_CANN_VERSION" in text
+    assert "DEEP_CANN_BUILD" in text
 
 
 def test_workflow_installs_system_deps_before_building() -> None:

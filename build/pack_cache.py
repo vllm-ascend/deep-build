@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from common import MANIFEST_PATH, cache_version, load_manifest
+from common import MANIFEST_PATH, cache_version, cann_baseline, load_manifest
 
 
 def _record_line(arcname: str, data: bytes) -> str:
@@ -139,6 +139,8 @@ def main() -> int:
     release_tag = repo_manifest["release_tag"]
     cache_pkg = repo_manifest["cache_package"]
     version = cache_version(repo_manifest)
+    cann_version, cann_build = cann_baseline(repo_manifest)
+    target_meta = {**repo_manifest["target"], "cann": cann_version, "cann_build": cann_build}
 
     dg_dir = args.dg_dir.resolve()
     tl_dir = args.tl_dir.resolve()
@@ -155,7 +157,7 @@ def main() -> int:
     bundle_manifest = {
         "release_tag": release_tag,
         "cache_package": {**cache_pkg, "version": version},
-        "target": repo_manifest["target"],
+        "target": target_meta,
         "model_profile": repo_manifest["model_profile"],
         "bisheng_version": bisheng_ver,
         "upstream_commits": {pkg: spec["commit"] for pkg, spec in repo_manifest["packages"].items()},

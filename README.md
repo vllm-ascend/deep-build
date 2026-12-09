@@ -16,7 +16,7 @@ This repository keeps `vllm-project/vllm-ascend` free of third-party deep-series
 ## Versioning & Release Artifacts
 
 Release tags follow upstream's `public-release-YY-MM` convention: `public-release-26-12-a5-cann9.3.0`.
-Operator wheel versions follow PEP 440 `<upstream_semver>+g<7-char-commit-sha>.cann<CANN-version>.<CANN-build>`, where the CANN build number is the image-tag timestamp (e.g. `cann9.3.0.20261203200000`; the image tag writes the same build as `9.3.0_20261203200000`, which PEP 440 normalizes to dots). This keeps wheels from different CANN baselines distinguishable, aligned with `setuptools-scm` and `cannbotdsl` on the Ascend PyPI index. The JIT cache additionally appends `.tl<tilelang-version>` (`0.1.15` → `tl0115`) so a tilelang bump produces a distinct cache wheel:
+Operator wheel versions follow PEP 440 `<upstream_semver>+g<7-char-commit-sha>.cann<CANN-version>[.<CANN-build>]`. CI derives the CANN part from the image tag (`9.3.0_20261203200000` → `cann9.3.0.20261203200000`; a formal tag such as `9.3.0-beta.2` has no timestamp and yields `cann9.3.0.beta.2`); `manifest.json` is only the local-build fallback. PEP 440 normalizes the tag's underscore/hyphen separators to dots, and an unparseable image reference fails the job instead of silently reusing a stale baseline. This keeps wheels from different CANN baselines distinguishable, aligned with `setuptools-scm` and `cannbotdsl` on the Ascend PyPI index. The JIT cache additionally appends `.tl<tilelang-version>` (`0.1.15` → `tl0115`) so a tilelang bump produces a distinct cache wheel:
 
 | Artifact | Version / Wheel Tag | Size | Upstream Repo & Commit |
 | :--- | :--- | :--- | :--- |
@@ -106,11 +106,30 @@ DeepGEMM-Ascend compiles DeepJIT, whose `exception.hpp` includes
 `<elfutils/libdwfl.h>`. `libdw` is `dlopen`ed at runtime, so nothing is linked
 into the wheels. The script installs `g++-12` because jammy's default `g++` 11
 lacks the required C++20 support; `build/common.py` selects it ahead of the CANN
-`hcc` cross toolchain. Override the image with the `build_image` dispatch input or the
-`DEEP_BUILD_IMAGE` repository variable; the default is the multi-arch digest
-`swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3`,
-i.e. tag `9.3.0_20261203200000-950-ubuntu22.04-py3.12` pinned so a retag cannot
-silently change the build baseline.
+`hcc` cross toolchain.
+
+The default image is
+`swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3`:
+the tag stays parseable while the digest keeps the pull reproducible. Override it
+with the `build_image` dispatch input or the `DEEP_BUILD_IMAGE` repository
+variable.
+
+Before the build, `scripts/parse_cann_image.py` derives the wheel version suffix
+from the image tag:
+
+| Image tag | Suffix |
+| :--- | :--- |
+| `9.3.0_20261203200000-950-ubuntu22.04-py3.12` | `cann9.3.0.20261203200000` |
+| `9.3.0-beta.2-950-ubuntu22.04-py3.11` | `cann9.3.0.beta.2` |
+| `9.3.0-beta.2_20261203200000-950-ubuntu22.04-py3.11` | `cann9.3.0.beta.2.20261203200000` |
+
+The resolved `DEEP_CANN_VERSION` / `DEEP_CANN_BUILD` / `DEEP_CANN_IMAGE` are
+passed into the container and take precedence over `manifest.json` (which stays
+as the local-build fallback). Changing the image tag therefore updates the
+version suffix automatically; an unparseable reference (`latest`, tagless or
+digest-only) fails the job unless `cann_version` (and optionally `cann_build`)
+is supplied explicitly. The same values are embedded in each wheel's
+`_build_info.py` and in the JIT cache manifest for provenance.
 
 ### Building a subset of the packages
 

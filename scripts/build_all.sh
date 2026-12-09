@@ -84,7 +84,19 @@ for line in cann_info.read_text(encoding="utf-8").splitlines():
     if line.startswith("version="):
         cann_ver = line.split("=", 1)[1].strip()
         break
-assert cann_ver.startswith(tgt["cann"]), f"Expected CANN {tgt['cann']}, got {cann_ver!r}"
+expected_cann = os.environ.get("DEEP_CANN_VERSION") or tgt["cann"]
+if "DEEP_CANN_BUILD" in os.environ:
+    expected_build = os.environ["DEEP_CANN_BUILD"]
+else:
+    expected_build = tgt.get("cann_build") or ""
+expected_core = expected_cann.split("-", 1)[0]
+actual_core = cann_ver.split("-", 1)[0]
+assert actual_core == expected_core, f"Expected CANN {expected_cann}, got {cann_ver!r}"
+if (expected_cann, expected_build) != (tgt["cann"], tgt.get("cann_build") or ""):
+    print(
+        f"[PREFLIGHT] CANN baseline from environment: {expected_cann} "
+        f"build={expected_build or '(none)'}"
+    )
 print(
     f"[PREFLIGHT OK] Python {sys.version.split()[0]}, CANN={cann_ver}, "
     f"torch={torch.__version__}, torch_npu={torch_npu.__version__}, tilelang={tilelang.__version__}"
