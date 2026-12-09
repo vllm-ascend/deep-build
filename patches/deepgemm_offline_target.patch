@@ -13,7 +13,7 @@ index 95c388b..b278590 100644
 +    const std::optional<bool>& low_latency,
 +    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0) {
 +    DJ_HOST_ASSERT(runtime->get_dry_run(), "compile_mega_moe_offline requires dry_run=True");
-+    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
++    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
 +    const auto workspace = [&]() -> layout::Workspace {
 +        const auto raw_ws = get_workspace(
 +            num_ranks, num_experts, num_max_tokens_per_rank, num_topk,

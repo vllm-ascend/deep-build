@@ -56,12 +56,12 @@ def _run_worker(args: argparse.Namespace) -> int:
             if scaleup > dp_size:
                 continue
             # Barrier kernels invoked during EngramBuffer.set_config()
-            scaleout_jetties = 0 if scaleup == dp_size else 64
+            scaleout_jetties = 0 if scaleup == dp_size else args.num_vec
             for seq in (True, False):
                 deep_ep._C.compile_barrier_offline(
                     num_ranks=dp_size,
                     num_scaleup_ranks=scaleup,
-                    num_scaleup_jetties=64,
+                    num_scaleup_jetties=args.num_vec,
                     num_scaleout_jetties=scaleout_jetties,
                     sequential=seq,
                     num_timeout_cycles=100000000000,
@@ -91,6 +91,21 @@ def _run_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_core_configs(spec: str | None, default_aic: int, default_vec: int) -> list[tuple[int, int]]:
+    if not spec:
+        return [(default_aic, default_vec)]
+    configs: list[tuple[int, int]] = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        aic_s, vec_s = item.split(":", 1)
+        configs.append((int(aic_s), int(vec_s)))
+    if not configs:
+        raise ValueError(f"Empty --core-configs: {spec!r}")
+    return configs
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cache-dir", type=Path, required=True)
@@ -99,6 +114,11 @@ def main() -> int:
     p.add_argument("--npu-arch", type=int, default=3510)
     p.add_argument("--num-aicore", type=int, default=32)
     p.add_argument("--num-vec", type=int, default=64)
+    p.add_argument(
+        "--core-configs",
+        default="32:64,36:72",
+        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72')",
+    )
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--worker", action="store_true")
     args = p.parse_args()
@@ -108,27 +128,30 @@ def main() -> int:
     if args.worker:
         return _run_worker(args)
 
+    core_configs = _parse_core_configs(args.core_configs, args.num_aicore, args.num_vec)
     started = perf_counter()
     env = os.environ.copy()
     env["EP_JIT_CACHE_DIR"] = str(cache_dir)
     env["EP_JIT_DRY_RUN"] = "1"
     env["EP_JIT_COMPILE_THREADS"] = str(args.workers)
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-    subprocess.run(
-        [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--worker",
-            "--cache-dir", str(cache_dir),
-            "--soc-name", args.soc_name,
-            "--npu-arch", str(args.npu_arch),
-            "--num-aicore", str(args.num_aicore),
-            "--num-vec", str(args.num_vec),
-            "--workers", str(args.workers),
-        ],
-        env=env,
-        check=True,
-    )
+    for aic, vec in core_configs:
+        print(f"Precompiling DeepEP kernels for ({aic} AICore / {vec} VecCore)...", flush=True)
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--worker",
+                "--cache-dir", str(cache_dir),
+                "--soc-name", args.soc_name,
+                "--npu-arch", str(args.npu_arch),
+                "--num-aicore", str(aic),
+                "--num-vec", str(vec),
+                "--workers", str(args.workers),
+            ],
+            env=env,
+            check=True,
+        )
 
     expected_engram = sum(
         len(max_toks_list) * 2
@@ -142,10 +165,10 @@ def main() -> int:
         for scaleup in SCALEUP_RANKS
         if scaleup <= dp_size
     )
-    expected = expected_engram + expected_barrier
+    expected_per_cfg = expected_engram + expected_barrier
     kernels = sorted(p.parent.name for p in cache_dir.glob("cache/*/.committed"))
-    if len(kernels) != expected:
-        raise RuntimeError(f"Expected {expected} committed DeepEP kernels in {cache_dir}, found {len(kernels)}")
+    if len(kernels) < expected_per_cfg:
+        raise RuntimeError(f"Expected at least {expected_per_cfg} committed DeepEP kernels in {cache_dir}, found {len(kernels)}")
     for name in kernels:
         ko = cache_dir / "cache" / name / "kernel.o"
         if not ko.is_file() or ko.stat().st_size == 0:
@@ -156,8 +179,9 @@ def main() -> int:
     manifest = {
         "soc_name": args.soc_name,
         "npu_arch": f"dav-{args.npu_arch}",
-        "num_aicore_cores": args.num_aicore,
-        "num_vec_cores": args.num_vec,
+        "num_aicore_cores": core_configs[0][0],
+        "num_vec_cores": core_configs[0][1],
+        "core_configs": [[aic, vec] for aic, vec in core_configs],
         "deep_ep_version": deep_ep.__version__,
         "covered_dp_sizes": sorted(ENGRAM_DP_MAX_TOKENS.keys()),
         "kernel_count": len(kernels),

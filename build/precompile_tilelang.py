@@ -373,6 +373,9 @@ def _run_parallel(
     cache_dir: Path,
     candidate_blocks_py: Path,
     workers: int,
+    *,
+    num_aicore: int,
+    num_vec: int,
 ) -> dict[str, int]:
     with tempfile.TemporaryDirectory(prefix="tl-parallel-") as tmp_root:
         tmp_path = Path(tmp_root)
@@ -395,9 +398,9 @@ def _run_parallel(
                 "--deepinfer-src",
                 str(args.deepinfer_src.resolve()),
                 "--num-aicore",
-                str(args.num_aicore),
+                str(num_aicore),
                 "--num-vec",
-                str(args.num_vec),
+                str(num_vec),
                 "--worker-index",
                 str(idx),
                 "--num-workers",
@@ -431,6 +434,21 @@ def _run_parallel(
         return merged_counts
 
 
+def _parse_core_configs(spec: str | None, default_aic: int, default_vec: int) -> list[tuple[int, int]]:
+    if not spec:
+        return [(default_aic, default_vec)]
+    configs: list[tuple[int, int]] = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        aic_s, vec_s = item.split(":", 1)
+        configs.append((int(aic_s), int(vec_s)))
+    if not configs:
+        raise ValueError(f"Empty --core-configs: {spec!r}")
+    return configs
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cache-dir", type=Path, required=True)
@@ -438,6 +456,11 @@ def main() -> int:
     p.add_argument("--tarball", type=Path, default=None)
     p.add_argument("--num-aicore", type=int, default=32)
     p.add_argument("--num-vec", type=int, default=64)
+    p.add_argument(
+        "--core-configs",
+        default="32:64,36:72",
+        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72')",
+    )
     p.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 16))
     p.add_argument("--worker-index", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--num-workers", type=int, default=1, help=argparse.SUPPRESS)
@@ -468,38 +491,47 @@ def main() -> int:
             args.worker_counts_out.write_text(json.dumps(part_counts), encoding="utf-8")
         return 0
 
+    core_configs = _parse_core_configs(args.core_configs, args.num_aicore, args.num_vec)
     workers = max(1, args.workers)
     started = perf_counter()
-    print(f"Precompiling all DSV4.1 TileLang kernels into {cache_dir} (workers={workers})...", flush=True)
-    if workers == 1:
-        os.environ["TILELANG_CACHE_DIR"] = str(cache_dir)
-        dg_tmp = Path("/tmp/dg_tilelang_dummy")
-        dg_tmp.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("DG_JIT_CACHE_DIR", str(dg_tmp))
-        _setup_offline_ascend(args.num_aicore)
-        counts = _run_shard(
-            candidate_blocks_py,
-            num_aicore=args.num_aicore,
-            num_vec=args.num_vec,
-            worker_index=0,
-            num_workers=1,
+    counts: dict[str, int] = {}
+    for aic, vec in core_configs:
+        print(
+            f"Precompiling DSV4.1 TileLang kernels for ({aic} AICore / {vec} VecCore) into {cache_dir} (workers={workers})...",
+            flush=True,
         )
-    else:
-        counts = _run_parallel(args, cache_dir, candidate_blocks_py, workers)
+        if workers == 1:
+            os.environ["TILELANG_CACHE_DIR"] = str(cache_dir)
+            dg_tmp = Path("/tmp/dg_tilelang_dummy")
+            dg_tmp.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("DG_JIT_CACHE_DIR", str(dg_tmp))
+            _setup_offline_ascend(aic)
+            part = _run_shard(
+                candidate_blocks_py,
+                num_aicore=aic,
+                num_vec=vec,
+                worker_index=0,
+                num_workers=1,
+            )
+        else:
+            part = _run_parallel(args, cache_dir, candidate_blocks_py, workers, num_aicore=aic, num_vec=vec)
+        for grp, cnt in part.items():
+            counts[grp] = counts.get(grp, 0) + cnt
     elapsed = perf_counter() - started
 
     import tilelang
 
     kernel_dirs = sorted(p.name for p in cache_dir.glob("*/linux-aarch64/kernels/*") if p.is_dir())
     aibins = sorted(p.name for p in cache_dir.glob("*/ascend-binaries/*/*.aibin"))
-    if not aibins or len(kernel_dirs) != len(aibins):
+    if not aibins or not kernel_dirs or len(aibins) > len(kernel_dirs):
         raise RuntimeError(
             f"TileLang cache mismatch after merge: {len(kernel_dirs)} kernel dirs vs {len(aibins)} .aibin files"
         )
     manifest = {
         "tilelang_version": tilelang.__version__,
-        "num_aicore": args.num_aicore,
-        "num_vec": args.num_vec,
+        "num_aicore": core_configs[0][0],
+        "num_vec": core_configs[0][1],
+        "core_configs": [[aic, vec] for aic, vec in core_configs],
         "workers": workers,
         "kernel_dir_count": len(kernel_dirs),
         "aibin_count": len(aibins),

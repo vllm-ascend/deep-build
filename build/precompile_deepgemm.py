@@ -351,7 +351,14 @@ def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_
     print(f"ALL {len(tasks)} DeepGEMM groups compiled cleanly in {perf_counter() - started:.2f}s!", flush=True)
 
 
-def write_manifest_and_pack(cache_dir: Path, tarball: Path | None, *, soc_name: str, npu_arch: int, num_aicore: int, num_vec: int) -> None:
+def write_manifest_and_pack(
+    cache_dir: Path,
+    tarball: Path | None,
+    *,
+    soc_name: str,
+    npu_arch: int,
+    core_configs: list[tuple[int, int]],
+) -> None:
     bisheng_ver = subprocess.check_output(["bisheng", "--version"], text=True).strip()
     lld_ver = subprocess.check_output(["ld.lld", "--version"], text=True).strip()
     kernels = sorted(p.parent.name for p in cache_dir.glob("cache/*/.committed"))
@@ -369,8 +376,9 @@ def write_manifest_and_pack(cache_dir: Path, tarball: Path | None, *, soc_name: 
     manifest = {
         "soc_name": soc_name,
         "npu_arch": f"dav-{npu_arch}",
-        "num_aicore_cores": num_aicore,
-        "num_vec_cores": num_vec,
+        "num_aicore_cores": core_configs[0][0],
+        "num_vec_cores": core_configs[0][1],
+        "core_configs": [[aic, vec] for aic, vec in core_configs],
         "deep_gemm_version": deep_gemm.__version__,
         "covered_prs": ["#24151", "#24148", "#24599", "#24480", "#24482"],
         "covered_ep_sizes": sorted(MOE_RANK_MAX_TOKENS.keys()),
@@ -397,6 +405,21 @@ def write_manifest_and_pack(cache_dir: Path, tarball: Path | None, *, soc_name: 
         print(f"Wrote manifest for {len(kernels)} DeepGEMM kernels ({dict(sorted(counts.items()))}) in {cache_dir}", flush=True)
 
 
+def _parse_core_configs(spec: str | None, default_aic: int, default_vec: int) -> list[tuple[int, int]]:
+    if not spec:
+        return [(default_aic, default_vec)]
+    configs: list[tuple[int, int]] = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        aic_s, vec_s = item.split(":", 1)
+        configs.append((int(aic_s), int(vec_s)))
+    if not configs:
+        raise ValueError(f"Empty --core-configs: {spec!r}")
+    return configs
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cache-dir", type=Path, required=True)
@@ -405,38 +428,63 @@ def main() -> int:
     p.add_argument("--npu-arch", type=int, default=3510)
     p.add_argument("--num-aicore", type=int, default=32)
     p.add_argument("--num-vec", type=int, default=64)
+    p.add_argument(
+        "--core-configs",
+        default="32:64,36:72",
+        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72')",
+    )
     p.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 16))
     p.add_argument("--verify-only", action="store_true")
+    p.add_argument("--single-scan", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
 
-    args.cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = args.cache_dir.resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
     if args.verify_only:
-        scan(args.cache_dir.resolve(), soc_name=args.soc_name, npu_arch=args.npu_arch,
+        scan(cache_dir, soc_name=args.soc_name, npu_arch=args.npu_arch,
              num_aicore=args.num_aicore, num_vec=args.num_vec, verify=True, workers=1)
         return 0
+    if args.single_scan:
+        scan(cache_dir, soc_name=args.soc_name, npu_arch=args.npu_arch,
+             num_aicore=args.num_aicore, num_vec=args.num_vec, verify=False, workers=args.workers)
+        return 0
 
-    scan(args.cache_dir.resolve(), soc_name=args.soc_name, npu_arch=args.npu_arch,
-         num_aicore=args.num_aicore, num_vec=args.num_vec, verify=False, workers=args.workers)
-    subprocess.run(
-        [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--cache-dir", str(args.cache_dir.resolve()),
-            "--soc-name", args.soc_name,
-            "--npu-arch", str(args.npu_arch),
-            "--num-aicore", str(args.num_aicore),
-            "--num-vec", str(args.num_vec),
-            "--verify-only",
-        ],
-        check=True,
-    )
+    core_configs = _parse_core_configs(args.core_configs, args.num_aicore, args.num_vec)
+    for aic, vec in core_configs:
+        print(f"Precompiling DeepGEMM kernels for ({aic} AICore / {vec} VecCore)...", flush=True)
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--cache-dir", str(cache_dir),
+                "--soc-name", args.soc_name,
+                "--npu-arch", str(args.npu_arch),
+                "--num-aicore", str(aic),
+                "--num-vec", str(vec),
+                "--workers", str(args.workers),
+                "--single-scan",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--cache-dir", str(cache_dir),
+                "--soc-name", args.soc_name,
+                "--npu-arch", str(args.npu_arch),
+                "--num-aicore", str(aic),
+                "--num-vec", str(vec),
+                "--verify-only",
+            ],
+            check=True,
+        )
     write_manifest_and_pack(
-        args.cache_dir.resolve(),
+        cache_dir,
         args.tarball.resolve() if args.tarball is not None else None,
         soc_name=args.soc_name,
         npu_arch=args.npu_arch,
-        num_aicore=args.num_aicore,
-        num_vec=args.num_vec,
+        core_configs=core_configs,
     )
     return 0
 

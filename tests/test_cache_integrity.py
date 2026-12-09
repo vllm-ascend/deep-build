@@ -75,11 +75,23 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
             precompile = Path(__file__).resolve().parent.parent / "build" / "precompile_deepgemm.py"
             env = os.environ.copy()
             env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-            subprocess.run(
-                [sys.executable, str(precompile), "--cache-dir", str(root / "dg_jit"), "--verify-only"],
-                env=env,
-                check=True,
-            )
+            core_configs = dg_manifest.get("core_configs", [[32, 64]])
+            for aic, vec in core_configs:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(precompile),
+                        "--cache-dir",
+                        str(root / "dg_jit"),
+                        "--num-aicore",
+                        str(aic),
+                        "--num-vec",
+                        str(vec),
+                        "--verify-only",
+                    ],
+                    env=env,
+                    check=True,
+                )
 
     print(f"[PASS] Unified JIT cache {artifact.name} verified cleanly!", flush=True)
 

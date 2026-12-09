@@ -7,6 +7,7 @@
     "npu_arch_num": 3510,
     "num_aicore_cores": 32,
     "num_vec_cores": 64,
+    "core_configs": [[32, 64], [36, 72]],
     "cann": "9.3.0",
     "cann_build": "20261203200000",
     "python": "3.12",
@@ -37,7 +38,8 @@
       "patches": [
         "gemm_syrk_compat.h",
         "projection_cache.patch",
-        "deepgemm_offline_target.patch"
+        "deepgemm_offline_target.patch",
+        "deepgemm_36core_compat.patch"
       ]
     },
     "deep-ep-ascend": {

@@ -12,6 +12,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC_DIR=${SRC_DIR:-"$REPO_ROOT/src"}
 OUT_DIR=${OUT_DIR:-"$REPO_ROOT/dist"}
 PLAT=${PLAT:-manylinux_2_35_aarch64}
+CORE_CONFIGS=${CORE_CONFIGS:-"32:64,36:72"}
 PATCH_REV=${PATCH_REV:-}
 WORKERS=${WORKERS:-$(nproc)}
 (( WORKERS > 16 )) && WORKERS=16
@@ -204,11 +205,11 @@ if wants deep-jit-cache-a5; then
   echo "=== [4/6] Precompile DG_JIT, TILELANG, and EP_JIT caches on pure CPU ==="
   rm -rf "$OUT_DIR/work/dg_jit" "$OUT_DIR/work/tilelang" "$OUT_DIR/work/ep_jit"
   python3 "$REPO_ROOT/build/precompile_deepep.py" \
-    --cache-dir "$OUT_DIR/work/ep_jit" --workers "$WORKERS"
+    --cache-dir "$OUT_DIR/work/ep_jit" --core-configs "$CORE_CONFIGS" --workers "$WORKERS"
   python3 "$REPO_ROOT/build/precompile_tilelang.py" \
-    --cache-dir "$OUT_DIR/work/tilelang" --deepinfer-src "$SRC_DIR/DeepInfer" --workers "$WORKERS"
+    --cache-dir "$OUT_DIR/work/tilelang" --deepinfer-src "$SRC_DIR/DeepInfer" --core-configs "$CORE_CONFIGS" --workers "$WORKERS"
   python3 "$REPO_ROOT/build/precompile_deepgemm.py" \
-    --cache-dir "$OUT_DIR/work/dg_jit" --workers "$WORKERS"
+    --cache-dir "$OUT_DIR/work/dg_jit" --core-configs "$CORE_CONFIGS" --workers "$WORKERS"
 
   # The JIT cache ships as the deep_jit_cache_a5 wheel; no separate .tar.gz is
   # produced anymore (see upstream commit "drop redundant cache .tar.gz").

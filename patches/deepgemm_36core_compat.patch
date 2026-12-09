@@ -1,0 +1,138 @@
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 95c388b..502178b 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -175,7 +175,7 @@ static void fp8_fp4_mega_moe(
+     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
+                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
+     const auto num_tokens = static_cast<uint32_t>(y.size(0));
+-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
++    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
+ 
+     // Registered allocations must remain valid until completion
+     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
+diff --git a/csrc/experimental/v41f_qkv_lora.hpp b/csrc/experimental/v41f_qkv_lora.hpp
+index 1bd86be..6f5439a 100644
+--- a/csrc/experimental/v41f_qkv_lora.hpp
++++ b/csrc/experimental/v41f_qkv_lora.hpp
+@@ -18,7 +18,7 @@ static void v41f_qkv_lora(
+     // Validate device placement and problem dimensions
+     constexpr uint32_t kHidden = 5120, kQLoraDim = 1280, kKVLatentDim = 512, kRopeDim = 64, kQKVDim = kQLoraDim + kKVLatentDim;
+     constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / MX_SF_DIVISOR * sizeof(uint16_t);
+-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
++    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
+     const int64_t m = x.first.size(0), n = q_b_weight.first.size(0);
+     DJ_HOST_ASSERT(m > 0 and m < 65536);
+     DJ_HOST_ASSERT(n == 32768 or n == 36864);
+diff --git a/csrc/experimental/v41f_wv_o_proj.hpp b/csrc/experimental/v41f_wv_o_proj.hpp
+index 46928a5..8d56ca3 100644
+--- a/csrc/experimental/v41f_wv_o_proj.hpp
++++ b/csrc/experimental/v41f_wv_o_proj.hpp
+@@ -16,7 +16,7 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
+     constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
+     constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
+     constexpr uint32_t kInputSFK = kWvInputDim / MX_SF_DIVISOR, kMidSFK = kMidDim / MX_SF_DIVISOR;
+-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
++    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
+     DJ_HOST_ASSERT(x.first.size(0) > 0);
+     const int64_t m = x.first.size(0);
+     for (const auto& t: {x.first, x.second, wv_weight.first, wv_weight.second, o_weight.first, o_weight.second, y})
+diff --git a/csrc/jit_kernels/mega_mhc.hpp b/csrc/jit_kernels/mega_mhc.hpp
+index 1423574..683e6ff 100644
+--- a/csrc/jit_kernels/mega_mhc.hpp
++++ b/csrc/jit_kernels/mega_mhc.hpp
+@@ -66,7 +66,7 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
+     const bool is_sf_row_major = y_sf.has_value() && y_sf->stride(1) == 1;
+     const c10::OptionalDeviceGuard device_guard(x.is_meta() ? std::nullopt : std::make_optional(x.device()));
+     const uint32_t num_ai_cores = runtime->get_num_sms();
+-    DJ_HOST_ASSERT(num_ai_cores == kNumAICores);
++    DJ_HOST_ASSERT(num_ai_cores >= kNumAICores);
+     const int epilogue_block_m = get_epilogue_block_m(shape_m);
+     const uint32_t norm_block_h = get_norm_block_h(shape_m, shape_h, epilogue_block_m);
+     // Assign Mix from the last AIV if its M blocks and the Norm/Quant H tiles fit on separate cores
+@@ -102,7 +102,7 @@ static void __instantiate() {{
+         reinterpret_cast<uintptr_t>(workspace.data_ptr()) + workspace_layout.num_bytes;
+     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
+         printf("%s\n", std::format("Mega shifted mHC: M={}, H={}, cores={}, workspace={} bytes",
+-                                   shape_m, shape_h, num_ai_cores, workspace_layout.num_bytes + num_y_bytes).c_str());
++                                   shape_m, shape_h, kNumAICores, workspace_layout.num_bytes + num_y_bytes).c_str());
+ 
+     const MixArgs mix_args{
+         .scales = gm_ptr<float>{3, reinterpret_cast<uintptr_t>(mix_scales.data_ptr())},
+@@ -122,7 +122,7 @@ static void __instantiate() {{
+         .y_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_sf.has_value() ? reinterpret_cast<uintptr_t>(y_sf->data_ptr()) : 0},
+         .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major ? 0 : 1)) : 0u};
+ 
+-    launch_replicated(kernel, {.num_blocks = static_cast<int>(num_ai_cores)}, KernelArgs{
++    launch_replicated(kernel, {.num_blocks = static_cast<int>(kNumAICores)}, KernelArgs{
+         .gm_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(residual.data_ptr())},
+         .gm_fn = gm_ptr<float>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(fn.data_ptr())},
+         .workspace = reinterpret_cast<float*>(workspace.data_ptr()),
+diff --git a/csrc/jit_kernels/paged_sparse_mqa_logits.hpp b/csrc/jit_kernels/paged_sparse_mqa_logits.hpp
+index d740478..f91d791 100644
+--- a/csrc/jit_kernels/paged_sparse_mqa_logits.hpp
++++ b/csrc/jit_kernels/paged_sparse_mqa_logits.hpp
+@@ -23,7 +23,7 @@ struct PagedSparseMQALayout {
+         num_q_tokens(num_q_tokens), num_max_sparse_blocks(num_max_sparse_blocks), sparse_block_kv(sparse_block_kv),
+         page_kv(page_kv), num_ai_cores(num_ai_cores), is_fp4(is_fp4) {
+         using namespace layout::paged_sparse_mqa_logits;
+-        DJ_HOST_ASSERT(num_ai_cores >= 1 && num_ai_cores <= 32);
++        DJ_HOST_ASSERT(num_ai_cores >= 1);
+         DJ_HOST_ASSERT(num_max_sparse_blocks > 0 && num_max_sparse_blocks <= kMaxOutputTokens / sparse_block_kv);
+         const uint64_t num_ranges = 2 * num_ai_cores, row_capacity = kMaxOutputTokens / sparse_block_kv;
+         const uint64_t num_records = num_ranges * ceil_div<uint64_t>(num_q_tokens, num_ranges) *
+diff --git a/deep_gemm/include/deep_gemm/paged_sparse_mqa_logits_metadata.hpp b/deep_gemm/include/deep_gemm/paged_sparse_mqa_logits_metadata.hpp
+index 5bb2e44..fa368c4 100644
+--- a/deep_gemm/include/deep_gemm/paged_sparse_mqa_logits_metadata.hpp
++++ b/deep_gemm/include/deep_gemm/paged_sparse_mqa_logits_metadata.hpp
+@@ -367,14 +367,17 @@ struct PrepareCursor {
+ template <uint32_t kNumAICores>
+ __simt_vf__ __launch_bounds__(32) inline void find_prepare_range(__ubuf__ volatile uint64_t* ub_range_costs, uint32_t aiv_idx) {
+     const uint32_t lane_idx = threadIdx.x, core_idx = aiv_idx / 2;
+-    uint64_t lane_costs[2], cost_prefixes[2];
++    constexpr uint32_t kWarpSize = 32;
++    constexpr uint32_t kNumBatches = (2 * kNumAICores + kWarpSize - 1) / kWarpSize;
++    uint64_t lane_costs[kNumBatches], cost_prefixes[kNumBatches];
++    uint64_t total_cost = 0;
+     #pragma unroll
+-    for (uint32_t batch_idx = 0; batch_idx < 2; ++ batch_idx) {
+-        lane_costs[batch_idx] = lane_idx + batch_idx * 32 < 2 * kNumAICores ? ub_range_costs[lane_idx + batch_idx * 32] : 0;
+-        cost_prefixes[batch_idx] = warp_prefix_sum(lane_costs[batch_idx], lane_idx);
++    for (uint32_t batch_idx = 0; batch_idx < kNumBatches; ++ batch_idx) {
++        const uint32_t range_idx = lane_idx + batch_idx * kWarpSize;
++        lane_costs[batch_idx] = range_idx < 2 * kNumAICores ? ub_range_costs[range_idx] : 0;
++        cost_prefixes[batch_idx] = total_cost + warp_prefix_sum(lane_costs[batch_idx], lane_idx);
++        total_cost = asc_shfl(cost_prefixes[batch_idx], kWarpSize - 1);
+     }
+-    cost_prefixes[1] += asc_shfl(cost_prefixes[0], 31);
+-    const uint64_t total_cost = asc_shfl(cost_prefixes[1], 31);
+     const uint64_t search_cost = (total_cost * core_idx + kNumAICores - 1) / kNumAICores;
+     auto ub_cursor = reinterpret_cast<__ubuf__ volatile PrepareCursor*>(ub_range_costs);
+     if (lane_idx == 0) {
+@@ -385,10 +388,10 @@ __simt_vf__ __launch_bounds__(32) inline void find_prepare_range(__ubuf__ volati
+         }
+     }
+     #pragma unroll
+-    for (uint32_t batch_idx = 0; batch_idx < 2; ++ batch_idx) {
++    for (uint32_t batch_idx = 0; batch_idx < kNumBatches; ++ batch_idx) {
+         if (cost_prefixes[batch_idx] - lane_costs[batch_idx] <= search_cost && search_cost < cost_prefixes[batch_idx]) {
+             ub_cursor->cost_prefix = cost_prefixes[batch_idx] - lane_costs[batch_idx];
+-            ub_cursor->prepare_idx = lane_idx + batch_idx * 32;
++            ub_cursor->prepare_idx = lane_idx + batch_idx * kWarpSize;
+         }
+     }
+ }
+@@ -527,10 +530,11 @@ __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
+ ) {
+     asc_init();
+     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
+-    static_assert(kNumMaxSparseBlocks <= kRowCapacity && kNumAIVs <= 64);
+-    static_assert(kNumAIVs * sizeof(uint64_t) <= kMetadataAlignmentBytes);
++    static_assert(kNumMaxSparseBlocks <= kRowCapacity);
++    static_assert(kNumAIVs > 0 && kNumAIVs % 2 == 0);
+     static_assert((24 * kRowCapacity + 256) * sizeof(uint32_t) + sizeof(LocalHeader) + 1024 <= kSparseUBBytes);
+     __ubuf__ uint32_t ub_workspace[24 * kRowCapacity + 256], ub_header_storage[sizeof(LocalHeader) / sizeof(uint32_t)];
++    static_assert(kNumAIVs * sizeof(uint64_t) <= sizeof(ub_workspace));
+     auto ub_header = reinterpret_cast<__ubuf__ LocalHeader*>(ub_header_storage);
+     const uint32_t aiv_idx = asc_get_block_idx();
+     const uint32_t first = (aiv_idx * num_q_tokens + kNumAIVs - 1) / kNumAIVs;

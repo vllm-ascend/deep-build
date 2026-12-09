@@ -61,6 +61,30 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         )
         iface_py.write_text(itext, encoding="utf-8")
 
+        # setup.py imports tests.kernelkit only for Platform / get_current_platform /
+        # check_kernel_reg_spill_in_artifact. Pure-CPU build containers have neither triton
+        # (imported by tests/kernelkit/bench.py) nor lspci (called by platform.py).
+        kk_init_py = checkout / "tests" / "kernelkit" / "__init__.py"
+        kk_text = kk_init_py.read_text(encoding="utf-8")
+        kk_text = replace_exact(kk_text, "from . import bench\n", "", context="deep_select kernelkit bench module")
+        kk_text = replace_exact(
+            kk_text,
+            "from .bench import bench, bench_by_cuda_events\n",
+            "",
+            context="deep_select kernelkit bench symbols",
+        )
+        kk_init_py.write_text(kk_text, encoding="utf-8")
+
+        platform_py = checkout / "tests" / "kernelkit" / "platform.py"
+        ptext = platform_py.read_text(encoding="utf-8")
+        ptext = replace_exact(
+            ptext,
+            '    if os.path.exists("/dev/davinci_manager"):\n        return Platform.ASCEND',
+            '    if os.environ.get("DEEP_SELECT_BUILD_TARGET_PLATFORM") == "ASCEND" or os.path.exists("/dev/davinci_manager"):\n        return Platform.ASCEND',
+            context="deep_select kernelkit platform",
+        )
+        platform_py.write_text(ptext, encoding="utf-8")
+
         setup_py = checkout / "setup.py"
         stext = setup_py.read_text(encoding="utf-8")
         stext = replace_exact(stext, 'name="deep_select"', 'name="deep-select-ascend"', context="deep_select name")

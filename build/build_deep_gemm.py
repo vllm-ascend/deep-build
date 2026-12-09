@@ -43,7 +43,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         checkout = work / "src"
         shutil.copytree(src_dir, checkout, ignore=shutil.ignore_patterns(".git", "build", "*.egg-info"))
 
-        for patch_name in ("projection_cache.patch", "deepgemm_offline_target.patch"):
+        for patch_name in ("projection_cache.patch", "deepgemm_offline_target.patch", "deepgemm_36core_compat.patch"):
             patch = (patches_dir / patch_name).resolve()
             run(["git", "apply", str(patch)], cwd=checkout)
 
