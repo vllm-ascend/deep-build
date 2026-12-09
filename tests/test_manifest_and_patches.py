@@ -151,6 +151,25 @@ def test_injected_cann_without_build_drops_timestamp(monkeypatch):
     assert cann_suffix(manifest) == "cann9.3.0.beta.2"
 
 
+def test_cann_version_core_ignores_patch_and_prerelease_suffixes():
+    import pytest
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "build"))
+    from common import cann_version_core
+
+    # Nightly image tags omit the patch marker that the toolkit reports.
+    assert cann_version_core("9.3.0") == (9, 3, 0)
+    assert cann_version_core("9.3.0.P253") == (9, 3, 0)
+    assert cann_version_core("9.3.0-beta.2") == (9, 3, 0)
+    assert cann_version_core(" 9.3.0 ") == (9, 3, 0)
+    assert cann_version_core("9.3.1.P1") == (9, 3, 1)
+    assert cann_version_core("9.3.1.P1") != cann_version_core("9.3.0.P253")
+
+    with pytest.raises(ValueError, match="cannot parse CANN version"):
+        cann_version_core("latest")
+
+
 def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
     import sys
     from zipfile import ZipFile

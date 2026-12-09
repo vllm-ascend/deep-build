@@ -165,7 +165,10 @@ The `tile-kernels` wheel is pure Python (`py3-none-any`), so it can be built
 without the CANN image by calling the builder directly:
 `python3 build/build_tile_kernels.py --src src/TileKernels --out dist/wheels`.
 `build_all.sh` itself always starts with the full toolchain preflight, so within
-that script the CANN image is still required.
+that script the CANN image is still required. The preflight compares only the
+`X.Y.Z` core of the CANN version, so an image tag such as `9.3.0` is accepted
+when the installed toolkit reports `9.3.0.P253`; a different core (`9.3.1`)
+still fails.
 
 > **Note:** the `push` trigger in `ci.yml` is currently commented out until a
 > tagged build passes end to end. Until it is re-enabled, run the pipeline with

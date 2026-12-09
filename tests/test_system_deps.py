@@ -57,6 +57,10 @@ def test_build_all_preflight_accepts_injected_cann_baseline() -> None:
     text = BUILD_ALL.read_text(encoding="utf-8")
     assert "DEEP_CANN_VERSION" in text
     assert "DEEP_CANN_BUILD" in text
+    # The tag only carries X.Y.Z while the toolkit reports a patch suffix
+    # (9.3.0.P253), so the preflight must compare the numeric core.
+    assert "cann_version_core(expected_cann)" in text
+    assert "cann_version_core(cann_ver)" in text
 
 
 def test_workflow_installs_system_deps_before_building() -> None:

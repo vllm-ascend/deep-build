@@ -89,9 +89,17 @@ if "DEEP_CANN_BUILD" in os.environ:
     expected_build = os.environ["DEEP_CANN_BUILD"]
 else:
     expected_build = tgt.get("cann_build") or ""
-expected_core = expected_cann.split("-", 1)[0]
-actual_core = cann_ver.split("-", 1)[0]
-assert actual_core == expected_core, f"Expected CANN {expected_cann}, got {cann_ver!r}"
+sys.path.insert(0, str(Path(os.environ["REPO_ROOT"]) / "build"))
+from common import cann_version_core
+
+# The image tag only pins X.Y.Z; the installed toolkit also carries a patch
+# suffix (e.g. 9.3.0.P253), so compare the numeric core rather than the string.
+expected_core = cann_version_core(expected_cann)
+actual_core = cann_version_core(cann_ver)
+assert actual_core == expected_core, (
+    f"CANN core mismatch: image tag expects {expected_cann!r} "
+    f"(core {expected_core}), container reports {cann_ver!r} (core {actual_core})"
+)
 if (expected_cann, expected_build) != (tgt["cann"], tgt.get("cann_build") or ""):
     print(
         f"[PREFLIGHT] CANN baseline from environment: {expected_cann} "

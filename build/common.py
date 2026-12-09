@@ -73,6 +73,20 @@ def normalize_cann_component(value: str) -> str:
     return value.replace("-", ".").replace("_", ".").lower()
 
 
+def cann_version_core(value: str) -> tuple[int, int, int]:
+    """Return the ``(major, minor, patch)`` core of a CANN version string.
+
+    The image tag carries only ``9.3.0`` while the installed toolkit may report
+    a patch suffix such as ``9.3.0.P253``; prerelease tags look like
+    ``9.3.0-beta.2``. Only the numeric core is comparable across both, so the
+    preflight check compares these tuples instead of the raw strings.
+    """
+    match = re.match(r"^\s*(\d+)\.(\d+)\.(\d+)", value)
+    if not match:
+        raise ValueError(f"cannot parse CANN version {value!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
 def cann_suffix(manifest: dict) -> str:
     """Return the PEP 440 local suffix identifying the CANN baseline, e.g. `cann9.3.0.20261203200000`."""
     version, build = cann_baseline(manifest)
