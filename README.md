@@ -133,15 +133,21 @@ timestamp must come from the tag. The same values are embedded in each wheel's
 
 ### Building a subset of the packages
 
-`scripts/build_all.sh` builds all six artifacts by default. To rebuild only some
-of them, pass a comma-separated `PACKAGES` list, either locally or through the
-`packages` dispatch input:
+`scripts/build_all.sh` builds all six artifacts by default. Locally, pass a
+comma-separated `PACKAGES` list:
 
 ```bash
 # Locally
 PACKAGES=deep-gemm-ascend bash scripts/build_all.sh
 PACKAGES=tile-kernels,deep-select-ascend bash scripts/build_all.sh
 ```
+
+When running the workflow manually, tick the six checkboxes instead
+(`deep_gemm`, `deep_ep`, `deep_select`, `flash_mla`, `tile_kernels`,
+`jit_cache`). All are ticked by default; a tag push ignores the checkboxes and
+builds everything. Ticking `jit_cache` automatically includes the five operator
+wheels, because the cache cannot be packed without them. A manual dispatch with
+every box unticked fails instead of silently building all six.
 
 Valid names: `deep-gemm-ascend`, `deep-ep-ascend`, `deep-select-ascend`,
 `flash-mla-ascend`, `tile-kernels`, `deep-jit-cache-a5`. Behaviour when a subset

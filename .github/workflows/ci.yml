@@ -22,10 +22,30 @@ on:
         description: "Overwrite existing OBS objects (only for re-uploading a rebuilt wheel with the same filename)"
         type: boolean
         default: false
-      packages:
-        description: "Comma-separated packages to build (empty = all six). deep-jit-cache-a5 requires the other five wheels."
-        required: false
-        default: ""
+      deep_gemm:
+        description: "Build deep-gemm-ascend"
+        type: boolean
+        default: true
+      deep_ep:
+        description: "Build deep-ep-ascend"
+        type: boolean
+        default: true
+      deep_select:
+        description: "Build deep-select-ascend"
+        type: boolean
+        default: true
+      flash_mla:
+        description: "Build flash-mla-ascend"
+        type: boolean
+        default: true
+      tile_kernels:
+        description: "Build tile-kernels"
+        type: boolean
+        default: true
+      jit_cache:
+        description: "Build deep-jit-cache-a5 (implies all five operator wheels)"
+        type: boolean
+        default: true
 
 # Serialize builds for the same tag so two runs never race on OBS / Release
 # uploads. Non-tag runs (PRs, branch dispatches) get a unique group and run freely.
@@ -45,7 +65,7 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --quiet pytest
       - name: Run L1 unit tests
-        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py
+        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py
 
   l2-l3-cpu-build:
     name: L2/L3 Pure-CPU Wheels & JIT Cache Build
@@ -68,6 +88,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Derive CANN baseline from image tag
         run: python3 scripts/parse_cann_image.py --image "$BUILD_IMAGE" --github-env "$GITHUB_ENV"
+      - name: Resolve package selection
+        env:
+          INPUT_DEEP_GEMM: ${{ inputs.deep_gemm }}
+          INPUT_DEEP_EP: ${{ inputs.deep_ep }}
+          INPUT_DEEP_SELECT: ${{ inputs.deep_select }}
+          INPUT_FLASH_MLA: ${{ inputs.flash_mla }}
+          INPUT_TILE_KERNELS: ${{ inputs.tile_kernels }}
+          INPUT_JIT_CACHE: ${{ inputs.jit_cache }}
+        run: python3 scripts/select_packages.py --event "$GITHUB_EVENT_NAME" --github-env "$GITHUB_ENV"
       # The CANN image is ~6.4 GB compressed (~15 GB unpacked). Removing the
       # preinstalled SDKs/toolcache frees ~30 GB so the pull and build fit.
       - name: Free up disk space
@@ -103,7 +132,7 @@ jobs:
             -w /repo \
             -e MAX_JOBS=2 \
             -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
-            -e PACKAGES="${{ inputs.packages }}" \
+            -e PACKAGES="$PACKAGES" \
             -e DEEP_CANN_VERSION="$DEEP_CANN_VERSION" \
             -e DEEP_CANN_BUILD="$DEEP_CANN_BUILD" \
             -e DEEP_CANN_IMAGE="$BUILD_IMAGE" \
