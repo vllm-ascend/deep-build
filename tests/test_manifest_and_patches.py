@@ -43,6 +43,26 @@ def test_manifest_schema_and_commits():
     assert HEX40_RE.match(fmla["deepinfer_commit"]), "flash-mla-ascend: deepinfer_commit must be 40-char SHA"
 
 
+def test_manifest_abi_matches_wheel_gate_and_platform():
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+    from test_wheel_abi import MAX_GLIBC, MAX_GLIBCXX
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    target = manifest["target"]
+    assert target["max_glibc"] == ".".join(map(str, MAX_GLIBC))
+    assert target["max_glibcxx"] == ".".join(map(str, MAX_GLIBCXX))
+
+    expected_plat = f"manylinux_{MAX_GLIBC[0]}_{MAX_GLIBC[1]}_aarch64"
+    assert target["manylinux_plat"] == expected_plat
+
+    build_all = (REPO_ROOT / "scripts" / "build_all.sh").read_text(encoding="utf-8")
+    assert expected_plat in build_all, "build_all.sh must default to the manifest platform"
+    assert f"--max-glibc {target['max_glibc']}" in build_all
+    assert expected_plat in (REPO_ROOT / "build" / "common.py").read_text(encoding="utf-8")
+
+
 def test_all_python_scripts_compile():
     py_files = sorted(list((REPO_ROOT / "build").glob("*.py")) + list((REPO_ROOT / "tests").glob("*.py")))
     assert py_files, "Expected Python scripts under build/ and tests/"
@@ -68,10 +88,10 @@ def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
     sys.path.insert(0, str(REPO_ROOT / "tests"))
     from test_wheel_abi import verify_wheel
 
-    empty_native = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_34_aarch64.whl"
+    empty_native = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl"
     with ZipFile(empty_native, "w") as zf:
         zf.writestr("deep_gemm/__init__.py", "")
-    errs = verify_wheel(empty_native, max_glibc=(2, 34))
+    errs = verify_wheel(empty_native, max_glibc=(2, 35))
     assert any("expected native .so payload" in e for e in errs), f"Expected rejection, got: {errs}"
 
 

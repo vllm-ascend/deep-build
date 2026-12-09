@@ -11,7 +11,7 @@ set -eo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC_DIR=${SRC_DIR:-"$REPO_ROOT/src"}
 OUT_DIR=${OUT_DIR:-"$REPO_ROOT/dist"}
-PLAT=${PLAT:-manylinux_2_34_aarch64}
+PLAT=${PLAT:-manylinux_2_35_aarch64}
 PATCH_REV=${PATCH_REV:-}
 WORKERS=${WORKERS:-$(nproc)}
 (( WORKERS > 16 )) && WORKERS=16
@@ -95,7 +95,7 @@ PY
 # <elfutils/libdwfl.h>. Fail here instead of ten minutes into the build.
 if wants deep-gemm-ascend && [ ! -f /usr/include/elfutils/libdwfl.h ]; then
   echo "[PREFLIGHT ERROR] /usr/include/elfutils/libdwfl.h is missing;" \
-       "run scripts/install_system_deps.sh (elfutils-devel) in the container" >&2
+       "run scripts/install_system_deps.sh (elfutils-devel on RPM, libdw-dev on apt) in the container" >&2
   exit 1
 fi
 
@@ -145,7 +145,7 @@ shopt -s nullglob
 BUILT_WHEELS=("$OUT_DIR/wheels/"*.whl)
 shopt -u nullglob
 if (( ${#BUILT_WHEELS[@]} )); then
-  python3 "$REPO_ROOT/tests/test_wheel_abi.py" --max-glibc 2.34 "${BUILT_WHEELS[@]}"
+  python3 "$REPO_ROOT/tests/test_wheel_abi.py" --max-glibc 2.35 "${BUILT_WHEELS[@]}"
 else
   echo "[skip] no wheels present to verify" >&2
 fi
@@ -192,7 +192,7 @@ if wants deep-jit-cache-a5; then
     --ep-dir "$OUT_DIR/work/ep_jit" \
     --wheel-out "$OUT_DIR/wheels"
   CACHE_WHEEL=$(ls "$OUT_DIR/wheels/"deep_jit_cache_a5-*.whl)
-  python3 "$REPO_ROOT/tests/test_wheel_abi.py" --max-glibc 2.34 "$CACHE_WHEEL"
+  python3 "$REPO_ROOT/tests/test_wheel_abi.py" --max-glibc 2.35 "$CACHE_WHEEL"
   python3 "$REPO_ROOT/tests/test_cache_integrity.py" "$CACHE_WHEEL"
 else
   echo "=== [4/6] [5/6] Skipped: deep-jit-cache-a5 not selected ==="

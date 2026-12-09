@@ -102,7 +102,7 @@ def main() -> int:
     p.add_argument("--src", type=Path, required=True)
     p.add_argument("--patches", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--plat", default="manylinux_2_34_aarch64")
+    p.add_argument("--plat", default="manylinux_2_35_aarch64")
     p.add_argument("--patch-rev", default="")
     args = p.parse_args()
     build(args.src.resolve(), args.patches.resolve(), args.out.resolve(), args.plat, args.patch_rev)

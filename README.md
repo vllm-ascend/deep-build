@@ -2,12 +2,13 @@
 
 Pure-CPU build scripts, ABI verification gates, and multi-core offline JIT cache precompilers for DeepSeek-V4.1-Flash deep-series operators on **Ascend 950DT (A5, `dav-3510`) + CANN 9.3.0**.
 
-This repository keeps `vllm-project/vllm-ascend` free of third-party deep-series source trees, submodules, and build logic by publishing prebuilt `manylinux_2_34_aarch64` wheels and a unified precompiled JIT cache bundle.
+This repository keeps `vllm-project/vllm-ascend` free of third-party deep-series source trees, submodules, and build logic by publishing prebuilt `manylinux_2_35_aarch64` wheels and a unified precompiled JIT cache bundle.
 
 ## Target Matrix
 
 - **Hardware**: Ascend 950DT (`Ascend950DT_9582`, `dav-3510`, 32 AICore / 64 VecCore)
 - **Toolchain**: CANN `9.3.0`, Python `3.12`, PyTorch `2.13.0` (`cxx11_abi=True`), `torch-npu 2.13.0`, `tilelang 0.1.15`
+- **Runtime ABI**: `manylinux_2_35_aarch64` (`glibc >= 2.35`, `GLIBCXX >= 3.4.30`). Ubuntu 22.04 and openEuler 24.03 images are supported; glibc 2.34 images are no longer supported.
 - **Model Profile**: DeepSeek-V4.1-Flash
   - **Prefill**: `EP8` (up to `max_num_batched_tokens=8192`, single-card ops up to `16384`)
   - **Decode**: `EP8 / EP16 / EP32 / EP64 / EP128` (up to `max_num_batched_tokens=2048`, including DSpark `shared_base=True` and EDP row-sharded Engram)
@@ -19,12 +20,12 @@ Operator wheel versions follow PEP 440 `<upstream_semver>+g<7-char-commit-sha>` 
 
 | Artifact | Version / Wheel Tag | Size | Upstream Repo & Commit |
 | :--- | :--- | :--- | :--- |
-| `deep-gemm-ascend` | `0.1.6+gfd5d22d` (`cp312-manylinux_2_34_aarch64`) | 3.0 MiB | `deepseek-ai/DeepGEMM-Ascend@fd5d22d` |
-| `deep-ep-ascend` | `1.1.0+ga161447` (`cp312-manylinux_2_34_aarch64`) | 3.1 MiB | `deepseek-ai/DeepEP-Ascend@a161447` |
-| `deep-select-ascend` | `1.0.0+gbfa4507` (`cp312-manylinux_2_34_aarch64`) | 2.5 MiB | `deepseek-ai/DeepSelect@bfa4507` |
-| `flash-mla-ascend` | `0.1.0+gbfba1fd` (`py3-none-manylinux_2_34_aarch64`) | 1.1 MiB | `deepseek-ai/FlashMLA@bfba1fd` + `DeepInfer@d585e65` |
+| `deep-gemm-ascend` | `0.1.6+gfd5d22d` (`cp312-manylinux_2_35_aarch64`) | 3.0 MiB | `deepseek-ai/DeepGEMM-Ascend@fd5d22d` |
+| `deep-ep-ascend` | `1.1.0+ga161447` (`cp312-manylinux_2_35_aarch64`) | 3.1 MiB | `deepseek-ai/DeepEP-Ascend@a161447` |
+| `deep-select-ascend` | `1.0.0+gbfa4507` (`cp312-manylinux_2_35_aarch64`) | 2.5 MiB | `deepseek-ai/DeepSelect@bfa4507` |
+| `flash-mla-ascend` | `0.1.0+gbfba1fd` (`py3-none-manylinux_2_35_aarch64`) | 1.1 MiB | `deepseek-ai/FlashMLA@bfba1fd` + `DeepInfer@d585e65` |
 | `tile-kernels` | `2.2.0+g370fc7f` (`py3-none-any`) | 266 KiB | `deepseek-ai/TileKernels@370fc7f` |
-| `deep-jit-cache-a5` | `26.12.0+cann930` (`py3-none-manylinux_2_34_aarch64`) | 14.4 MiB | **885 kernels**: `dg_jit` (550) + `tilelang` (195) + `ep_jit` (140) |
+| `deep-jit-cache-a5` | `26.12.0+cann930` (`py3-none-manylinux_2_35_aarch64`) | 14.4 MiB | **885 kernels**: `dg_jit` (550) + `tilelang` (195) + `ep_jit` (140) |
 
 ## Quick Install (Runtime — Huawei Cloud Ascend PyPI)
 
@@ -59,7 +60,7 @@ pypi/packages/ascend/repos/pypi/<project>/<wheel-file>
 For example:
 
 ```
-pypi/packages/ascend/repos/pypi/deep-gemm-ascend/deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_34_aarch64.whl
+pypi/packages/ascend/repos/pypi/deep-gemm-ascend/deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl
 ```
 
 Local dry-run and upload:
@@ -96,17 +97,20 @@ CI publishes only on `public-release-*` tags (or a manual dispatch with
 `OBS_ACCESS_KEY_ID` / `OBS_SECRET_ACCESS_KEY` secrets.
 
 The L2/L3 build job runs on the free GitHub-hosted `ubuntu-24.04-arm` runner. It
-first frees ~30 GB of disk (`jlumbroso/free-disk-space`), then pulls a CANN 9.3.0
-manylinux_2_34 image and installs the pinned `torch` / `torch-npu` / `tilelang`
-via `build/install_deps.py` (versions come from `manifest.json`, not the
-workflow). Inside the container it also installs `elfutils-devel` /
-`elfutils-libelf-devel` and `ninja` via `scripts/install_system_deps.sh`:
+first frees ~30 GB of disk (`jlumbroso/free-disk-space`), then pulls the CANN
+9.3.0 Ubuntu 22.04 image and installs the pinned `torch` / `torch-npu` /
+`tilelang` via `build/install_deps.py` (versions come from `manifest.json`, not
+the workflow). `scripts/install_system_deps.sh` installs the native toolchain,
+the RDMA/NUMA/hiredis headers and `libdw-dev` / `libelf-dev` on that image:
 DeepGEMM-Ascend compiles DeepJIT, whose `exception.hpp` includes
-`<elfutils/libdwfl.h>`, and the manylinux image does not ship that header.
-`libdw` is `dlopen`ed at runtime, so nothing is linked into the wheels. Override
-the image with the `build_image` dispatch input or the
-`DEEP_BUILD_IMAGE` repository variable; the default is
-`quay.io/ascend/manylinux:9.3.0-beta.2-950-manylinux_2_34-py3.12`.
+`<elfutils/libdwfl.h>`. `libdw` is `dlopen`ed at runtime, so nothing is linked
+into the wheels. The script installs `g++-12` because jammy's default `g++` 11
+lacks the required C++20 support; `build/common.py` selects it ahead of the CANN
+`hcc` cross toolchain. Override the image with the `build_image` dispatch input or the
+`DEEP_BUILD_IMAGE` repository variable; the default is the multi-arch digest
+`swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3`,
+i.e. tag `9.3.0_20261203200000-950-ubuntu22.04-py3.12` pinned so a retag cannot
+silently change the build baseline.
 
 ### Building a subset of the packages
 
@@ -152,7 +156,7 @@ on a non-AArch64 host, otherwise pip reports `No matching distribution`):
 ```bash
 python3 -m pip index versions deep-gemm-ascend \
   --index-url https://repo.huaweicloud.com/ascend/repos/pypi \
-  --platform manylinux_2_34_aarch64 \
+  --platform manylinux_2_35_aarch64 \
   --python-version 3.12 \
   --implementation cp \
   --abi cp312
@@ -178,7 +182,7 @@ SKIP_FETCH=1 SRC_DIR=/path/to/src OUT_DIR=/path/to/out WORKERS=16 bash scripts/b
 ### Verification Tiers & Real A5 Results
 
 - **L1 (`tests/test_manifest_and_patches.py`, `tests/test_publish_obs.py`, `tests/test_install_deps.py`, `tests/test_package_selection.py`)**: Manifest schema, pinned 40-char SHAs, patch presence, Python syntax, OBS key/metadata logic, dependency pins, and package-selection consistency (`pytest`).
-- **L2 (`tests/test_wheel_abi.py`, `tests/test_clean_import.py`)**: Strict ELF checks (`AArch64`, `GLIBC <= 2.34`, `GLIBCXX <= 3.4.29`, no absolute `RUNPATH`, private static `libstdc++`, no vendored CANN/Torch runtime libs) + pure-CPU clean import.
+- **L2 (`tests/test_wheel_abi.py`, `tests/test_clean_import.py`)**: Strict ELF checks (`AArch64`, `GLIBC <= 2.35`, `GLIBCXX <= 3.4.30`, no absolute `RUNPATH`, private static `libstdc++`, no vendored CANN/Torch runtime libs) + pure-CPU clean import.
 - **L3 (`tests/test_cache_integrity.py`)**: Verifies all 3 cache subdirectories (`dg_jit/`, `tilelang/`, `ep_jit/`), non-empty binaries, and pure-CPU `set_projection_cache_only(True)` scan.
 - **L4 (`tests/test_a5_npu_smoke.py` + Real A5 E2E)**: Verified on real `Ascend950DT_9582` (`dav-3510`, CANN `9.3.0`) with `DeepSeek-V4.1-Flash`:
 

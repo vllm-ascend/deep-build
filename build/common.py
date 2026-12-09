@@ -82,11 +82,12 @@ def select_cxx20_compiler(cann: Path) -> tuple[str, bool]:
         Path("/opt/openEuler/gcc-toolset-14/root/usr/bin/g++"),
         Path("/opt/rh/gcc-toolset-14/root/usr/bin/g++"),
         Path("/opt/rh/gcc-toolset-13/root/usr/bin/g++"),
+        Path("/usr/bin/g++-12"),
     ):
         if candidate.is_file():
             return str(candidate), False
 
-    for name in ("g++-14", "g++-13"):
+    for name in ("g++-14", "g++-13", "g++-12"):
         if found := shutil.which(name):
             return found, False
 
@@ -116,6 +117,12 @@ def base_abi_env(cann: Path) -> dict[str, str]:
         extra_ld = f"-L{host_lib}"
     else:
         extra_ld = ""
+        # Keep the C compiler from the same toolchain when a versioned g++ is
+        # selected (e.g. g++-12 on Ubuntu 22.04), so C/C++ objects are built by
+        # one GCC release.
+        cc = shutil.which(Path(cxx).name.replace("g++", "gcc"))
+        if cc:
+            env.setdefault("CC", cc)
 
     static_flags = "-static-libstdc++ -static-libgcc -Wl,--exclude-libs,libstdc++.a -Wl,--exclude-libs,libgcc.a"
     env["LDFLAGS"] = f'{env.get("LDFLAGS", "")} {extra_ld} {static_flags}'.strip()
@@ -143,7 +150,7 @@ def detect_default_plat() -> str:
     m = re.search(r"(\d+)\.(\d+)\s*$", out)
     if m:
         return f"manylinux_{m.group(1)}_{m.group(2)}_aarch64"
-    return "manylinux_2_34_aarch64"
+    return "manylinux_2_35_aarch64"
 
 
 def strip_absolute_rpaths(wheel_path: Path) -> Path:

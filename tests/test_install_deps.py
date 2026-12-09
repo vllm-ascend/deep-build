@@ -59,7 +59,7 @@ def test_pip_command_uses_both_indexes_and_tools() -> None:
     assert "--extra-index-url https://download.pytorch.org/whl/cpu" in joined
     assert "--extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly" in joined
     assert "torch==2.13.0" in command
-    assert "auditwheel" in command
+    assert "auditwheel==6.8.2" in command
     assert "patchelf" in command
     assert "tree-sitter==0.25.2" in command
     assert "tree-sitter-cpp==0.23.4" in command

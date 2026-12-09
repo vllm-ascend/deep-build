@@ -20,7 +20,8 @@ EXTRA_INDEX_URLS = (
     "https://repo.huaweicloud.com/ascend/repos/pypi/nightly",
 )
 BUILD_TOOLS = (
-    "auditwheel",
+    # Pinned because manylinux_2_35 policy support is version sensitive.
+    "auditwheel==6.8.2",
     "patchelf",
     # Upstream setup.py imports scripts/generate_pyi.py during the metadata
     # phase, which needs a tree-sitter grammar plus the core runtime.

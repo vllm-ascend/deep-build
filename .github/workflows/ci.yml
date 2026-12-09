@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       build_image:
-        description: "Base image with CANN 9.3.0 (manylinux_2_34, Python 3.12). Leave empty to use vars.DEEP_BUILD_IMAGE or the default quay.io/ascend/manylinux image."
+        description: "Base image with CANN 9.3.0 (Ubuntu 22.04, Python 3.12). Leave empty to use vars.DEEP_BUILD_IMAGE or the default SWR image."
         required: false
         default: ""
       publish_obs:
@@ -60,7 +60,11 @@ jobs:
     permissions:
       contents: write
     env:
-      BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE || 'quay.io/ascend/manylinux:9.3.0-beta.2-950-manylinux_2_34-py3.12' }}
+      # Pinned by multi-arch index digest of
+      # swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12
+      # so a silent retag cannot change the build baseline. Override with the
+      # build_image input or the DEEP_BUILD_IMAGE repository variable.
+      BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE || 'swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3' }}
     steps:
       - uses: actions/checkout@v4
       # The CANN image is ~6.4 GB compressed (~15 GB unpacked). Removing the
@@ -87,9 +91,12 @@ jobs:
         run: docker pull "$BUILD_IMAGE"
       - name: Build wheels and JIT cache inside CPU container
         run: |
-          # The image entrypoint already sources the CANN/ATB set_env.sh files,
-          # so plain `bash -c` inherits bisheng, ASCEND_HOME_PATH, etc.
-          # MAX_JOBS is capped below nproc to keep peak memory under 16 GB.
+          # Source the toolkit explicitly instead of trusting the entrypoint:
+          # `docker run` keeps the entrypoint, but running with an overridden
+          # entrypoint or a different image must not silently lose CANN. The
+          # ordering mirrors the SWR image entrypoint, including the ATB
+          # --cxx_abi flag. MAX_JOBS is capped below nproc to keep peak memory
+          # under 16 GB.
           docker run --rm --security-opt seccomp=unconfined \
             -v "$PWD:/repo" \
             -w /repo \
@@ -98,9 +105,24 @@ jobs:
             -e PACKAGES="${{ inputs.packages }}" \
             "$BUILD_IMAGE" \
             bash -c '
-              set -euo pipefail
+              # Vendor set_env.sh scripts are not `set -u` safe, so enable it
+              # only after sourcing them.
+              set -eo pipefail
+              source /usr/local/Ascend/ascend-toolkit/set_env.sh
+              if [ -f /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh ]; then
+                source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh
+              fi
+              if [ -f /usr/local/Ascend/nnal/atb/set_env.sh ]; then
+                source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}
+              fi
+              set -u
               bash scripts/install_system_deps.sh
               python3 build/install_deps.py
+              echo "== toolchain =="
+              python3 --version
+              ldd --version 2>&1 | head -1 || true
+              g++-12 --version 2>&1 | head -1 || g++ --version 2>&1 | head -1 || true
+              bisheng --version 2>&1 | head -1 || true
               bash scripts/build_all.sh
             '
       # The container runs as root; hand the workspace back to the runner user

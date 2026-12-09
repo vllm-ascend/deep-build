@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a Python-ABI-independent (py3-none-manylinux_2_34_aarch64) flash_mla_ascend wheel.
+"""Build a Python-ABI-independent (py3-none-manylinux_2_35_aarch64) flash_mla_ascend wheel.
 
 Bundles:
   - flash_mla_ascend/_flashmla_C.so (STABLE_TORCH_LIBRARY, TORCH_TARGET_VERSION=2.10+, no libpython)
@@ -130,10 +130,7 @@ def compile_flashmla_so(flashmla_src: Path, build_dir: Path, cann: Path) -> Path
     bisheng = shutil.which("bisheng")
     if not bisheng:
         raise RuntimeError("bisheng not found on PATH")
-    host_cxx = shutil.which("g++")
-    is_hcc = False
-    if not host_cxx:
-        host_cxx, is_hcc = select_cxx20_compiler(cann)
+    host_cxx, is_hcc = select_cxx20_compiler(cann)
     torch_home = Path(torch.__file__).resolve().parent
     torch_npu_home = Path(torch_npu.__file__).resolve().parent
 
@@ -284,7 +281,7 @@ def main() -> int:
     p.add_argument("--flashmla-src", type=Path, required=True)
     p.add_argument("--deepinfer-src", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--plat", default="manylinux_2_34_aarch64")
+    p.add_argument("--plat", default="manylinux_2_35_aarch64")
     p.add_argument("--patch-rev", default="")
     args = p.parse_args()
     build(args.flashmla_src.resolve(), args.deepinfer_src.resolve(), args.out.resolve(), args.plat, args.patch_rev)

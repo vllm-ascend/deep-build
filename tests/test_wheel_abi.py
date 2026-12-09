@@ -8,8 +8,8 @@ import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
-MAX_GLIBC = (2, 34)
-MAX_GLIBCXX = (3, 4, 29)  # manylinux_2_34 / openEuler 22.03 ship 3.4.29; Ubuntu 22.04 ships 3.4.30
+MAX_GLIBC = (2, 35)
+MAX_GLIBCXX = (3, 4, 30)  # manylinux_2_35 / Ubuntu 22.04 ship 3.4.30
 
 # Expected native binary presence and libstdc++ policy per distribution prefix.
 WHEEL_POLICIES = {
@@ -163,7 +163,7 @@ def verify_wheel(wheel_path: Path, *, max_glibc: tuple[int, ...] = MAX_GLIBC) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheels", nargs="+", type=Path)
-    parser.add_argument("--max-glibc", default="2.34")
+    parser.add_argument("--max-glibc", default="2.35")
     args = parser.parse_args()
 
     max_glibc = parse_version(args.max_glibc)

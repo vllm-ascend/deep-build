@@ -12,9 +12,9 @@
     "torch": "2.13.0",
     "torch_npu": "2.13.0.post1",
     "tilelang": "0.1.15",
-    "manylinux_plat": "manylinux_2_34_aarch64",
-    "max_glibc": "2.34",
-    "max_glibcxx": "3.4.29"
+    "manylinux_plat": "manylinux_2_35_aarch64",
+    "max_glibc": "2.35",
+    "max_glibcxx": "3.4.30"
   },
   "model_profile": {
     "name": "DeepSeek-V4.1-Flash",

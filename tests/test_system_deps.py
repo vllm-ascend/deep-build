@@ -21,6 +21,27 @@ def test_script_installs_elfutils_headers() -> None:
     assert "ninja" in text
 
 
+def test_script_supports_ubuntu_apt_images() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    # The SWR CANN image is Ubuntu 22.04 and needs apt + the native toolchain.
+    assert "apt-get" in text
+    assert "libdw-dev" in text
+    assert "build-essential" in text
+    # g++ 11 on jammy is too old for the C++20 sources; g++-12 is explicit.
+    assert "gcc-12" in text
+    assert "g++-12" in text
+
+
+def test_workflow_uses_swr_ubuntu_cann_image() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    # Digest-pinned to the 9.3.0 Ubuntu 22.04 image used by vllm-ascend A5.
+    assert (
+        "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:"
+        "9317491e420fc8ff8017a24a2f1e063bb8e3d9c861a88dce639b757e5fdec1e3"
+    ) in text
+    assert "9.3.0_20261203200000-950-ubuntu22.04-py3.12" in text
+
+
 def test_workflow_installs_system_deps_before_building() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "scripts/install_system_deps.sh" in text
