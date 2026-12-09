@@ -19,7 +19,14 @@ EXTRA_INDEX_URLS = (
     "https://download.pytorch.org/whl/cpu",
     "https://repo.huaweicloud.com/ascend/repos/pypi/nightly",
 )
-BUILD_TOOLS = ("auditwheel", "patchelf")
+BUILD_TOOLS = (
+    "auditwheel",
+    "patchelf",
+    # Upstream setup.py imports scripts/generate_pyi.py during the metadata
+    # phase, which needs a tree-sitter grammar plus the core runtime.
+    "tree-sitter==0.25.2",
+    "tree-sitter-cpp==0.23.4",
+)
 
 
 def requirements(manifest: dict) -> list[str]:

@@ -61,7 +61,8 @@ def test_pip_command_uses_both_indexes_and_tools() -> None:
     assert "torch==2.13.0" in command
     assert "auditwheel" in command
     assert "patchelf" in command
-    assert not any("tree-sitter" in part for part in command)
+    assert "tree-sitter==0.25.2" in command
+    assert "tree-sitter-cpp==0.23.4" in command
 
 
 def test_dry_run_prints_command_without_installing(tmp_path: Path, monkeypatch, capsys) -> None:
