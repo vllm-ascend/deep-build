@@ -8,6 +8,7 @@
     "num_aicore_cores": 32,
     "num_vec_cores": 64,
     "cann": "9.3.0",
+    "cann_build": "20261203200000",
     "python": "3.12",
     "torch": "2.13.0",
     "torch_npu": "2.13.0.post1",
@@ -24,7 +25,7 @@
   "cache_package": {
     "name": "deep-jit-cache-a5",
     "import_name": "deep_jit_cache_a5",
-    "version": "26.12.0+cann930"
+    "base_version": "26.12.0"
   },
   "packages": {
     "deep-gemm-ascend": {

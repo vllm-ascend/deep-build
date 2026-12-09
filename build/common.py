@@ -51,12 +51,37 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def format_version(base_version: str, commit: str, patch_rev: str = "") -> str:
-    """Return PEP 440 version `<semver>+g<7-char-sha>` (avoids numeric leading-zero stripping)."""
+def cann_suffix(manifest: dict) -> str:
+    """Return the PEP 440 local suffix identifying the CANN baseline, e.g. `cann9.3.0.20261203200000`."""
+    target = manifest["target"]
+    build = target.get("cann_build")
+    return f"cann{target['cann']}.{build}" if build else f"cann{target['cann']}"
+
+
+def tilelang_tag(manifest: dict) -> str:
+    """Return the tilelang cache tag, e.g. 0.1.15 -> `tl0115`."""
+    return "tl" + "".join(manifest["target"]["tilelang"].split("."))
+
+
+def format_version(base_version: str, commit: str, patch_rev: str = "", suffix: str = "") -> str:
+    """Return PEP 440 version `<semver>+g<7-char-sha>[.patch][.suffix]` (avoids numeric leading-zero stripping)."""
     local = f"g{commit[:7]}"
     if patch_rev:
         local = f"{local}.{patch_rev}"
+    if suffix:
+        local = f"{local}.{suffix}"
     return f"{base_version}+{local}"
+
+
+def package_version(manifest: dict, base_version: str, commit: str, patch_rev: str = "") -> str:
+    """Operator wheel version: `<base>+g<sha>[.patch].cann<ver>.<build>`."""
+    return format_version(base_version, commit, patch_rev, suffix=cann_suffix(manifest))
+
+
+def cache_version(manifest: dict) -> str:
+    """JIT cache wheel version: `<base>+.cann<ver>.<build>.tl<tilelang>`."""
+    base = manifest["cache_package"]["base_version"]
+    return f"{base}+{cann_suffix(manifest)}.{tilelang_tag(manifest)}"
 
 
 def cann_home() -> Path:

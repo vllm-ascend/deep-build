@@ -16,16 +16,16 @@ This repository keeps `vllm-project/vllm-ascend` free of third-party deep-series
 ## Versioning & Release Artifacts
 
 Release tags follow upstream's `public-release-YY-MM` convention: `public-release-26-12-a5-cann9.3.0`.
-Operator wheel versions follow PEP 440 `<upstream_semver>+g<7-char-commit-sha>` (aligned with `setuptools-scm` and `cannbotdsl` on the Ascend PyPI index, preventing PEP 440 leading-zero stripping on all-digit hashes):
+Operator wheel versions follow PEP 440 `<upstream_semver>+g<7-char-commit-sha>.cann<CANN-version>.<CANN-build>`, where the CANN build number is the image-tag timestamp (e.g. `cann9.3.0.20261203200000`; the image tag writes the same build as `9.3.0_20261203200000`, which PEP 440 normalizes to dots). This keeps wheels from different CANN baselines distinguishable, aligned with `setuptools-scm` and `cannbotdsl` on the Ascend PyPI index. The JIT cache additionally appends `.tl<tilelang-version>` (`0.1.15` → `tl0115`) so a tilelang bump produces a distinct cache wheel:
 
 | Artifact | Version / Wheel Tag | Size | Upstream Repo & Commit |
 | :--- | :--- | :--- | :--- |
-| `deep-gemm-ascend` | `0.1.6+gfd5d22d` (`cp312-manylinux_2_35_aarch64`) | 3.0 MiB | `deepseek-ai/DeepGEMM-Ascend@fd5d22d` |
-| `deep-ep-ascend` | `1.1.0+ga161447` (`cp312-manylinux_2_35_aarch64`) | 3.1 MiB | `deepseek-ai/DeepEP-Ascend@a161447` |
-| `deep-select-ascend` | `1.0.0+gbfa4507` (`cp312-manylinux_2_35_aarch64`) | 2.5 MiB | `deepseek-ai/DeepSelect@bfa4507` |
-| `flash-mla-ascend` | `0.1.0+gbfba1fd` (`py3-none-manylinux_2_35_aarch64`) | 1.1 MiB | `deepseek-ai/FlashMLA@bfba1fd` + `DeepInfer@d585e65` |
-| `tile-kernels` | `2.2.0+g370fc7f` (`py3-none-any`) | 266 KiB | `deepseek-ai/TileKernels@370fc7f` |
-| `deep-jit-cache-a5` | `26.12.0+cann930` (`py3-none-manylinux_2_35_aarch64`) | 14.4 MiB | **885 kernels**: `dg_jit` (550) + `tilelang` (195) + `ep_jit` (140) |
+| `deep-gemm-ascend` | `0.1.6+gfd5d22d.cann9.3.0.20261203200000` (`cp312-manylinux_2_35_aarch64`) | 3.0 MiB | `deepseek-ai/DeepGEMM-Ascend@fd5d22d` |
+| `deep-ep-ascend` | `1.1.0+ga161447.cann9.3.0.20261203200000` (`cp312-manylinux_2_35_aarch64`) | 3.1 MiB | `deepseek-ai/DeepEP-Ascend@a161447` |
+| `deep-select-ascend` | `1.0.0+gbfa4507.cann9.3.0.20261203200000` (`cp312-manylinux_2_35_aarch64`) | 2.5 MiB | `deepseek-ai/DeepSelect@bfa4507` |
+| `flash-mla-ascend` | `0.1.0+gbfba1fd.cann9.3.0.20261203200000` (`py3-none-manylinux_2_35_aarch64`) | 1.1 MiB | `deepseek-ai/FlashMLA@bfba1fd` + `DeepInfer@d585e65` |
+| `tile-kernels` | `2.2.0+g370fc7f.cann9.3.0.20261203200000` (`py3-none-any`) | 266 KiB | `deepseek-ai/TileKernels@370fc7f` |
+| `deep-jit-cache-a5` | `26.12.0+cann9.3.0.20261203200000.tl0115` (`py3-none-manylinux_2_35_aarch64`) | 14.4 MiB | **885 kernels**: `dg_jit` (550) + `tilelang` (195) + `ep_jit` (140) |
 
 ## Quick Install (Runtime — Huawei Cloud Ascend PyPI)
 
@@ -33,12 +33,12 @@ Operator wheel versions follow PEP 440 `<upstream_semver>+g<7-char-commit-sha>` 
 # 1. Install all 6 prebuilt wheels (5 operators + unified precompiled JIT cache)
 PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi" \
 python3 -m pip install --no-deps \
-  "deep-gemm-ascend===0.1.6+gfd5d22d" \
-  "deep-ep-ascend===1.1.0+ga161447" \
-  "deep-select-ascend===1.0.0+gbfa4507" \
-  "flash-mla-ascend===0.1.0+gbfba1fd" \
-  "tile-kernels===2.2.0+g370fc7f" \
-  "deep-jit-cache-a5===26.12.0+cann930"
+  "deep-gemm-ascend===0.1.6+gfd5d22d.cann9.3.0.20261203200000" \
+  "deep-ep-ascend===1.1.0+ga161447.cann9.3.0.20261203200000" \
+  "deep-select-ascend===1.0.0+gbfa4507.cann9.3.0.20261203200000" \
+  "flash-mla-ascend===0.1.0+gbfba1fd.cann9.3.0.20261203200000" \
+  "tile-kernels===2.2.0+g370fc7f.cann9.3.0.20261203200000" \
+  "deep-jit-cache-a5===26.12.0+cann9.3.0.20261203200000.tl0115"
 
 # 2. Point runtime JIT cache dirs to the installed precompiled cache (writable overlay for DG_JIT / EP_JIT)
 CACHE_DIR=$(python3 -c "import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)")
@@ -60,7 +60,7 @@ pypi/packages/ascend/repos/pypi/<project>/<wheel-file>
 For example:
 
 ```
-pypi/packages/ascend/repos/pypi/deep-gemm-ascend/deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl
+pypi/packages/ascend/repos/pypi/deep-gemm-ascend/deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl
 ```
 
 Local dry-run and upload:

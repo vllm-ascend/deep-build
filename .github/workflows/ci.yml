@@ -133,7 +133,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: deep-build-a5-cann930
+          name: deep-build-a5-cann9.3.0-20261203200000
           path: dist/release/*
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/public-release-')
@@ -156,7 +156,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: deep-build-a5-cann930
+          name: deep-build-a5-cann9.3.0-20261203200000
           path: dist/release
       - uses: actions/setup-python@v5
         with:

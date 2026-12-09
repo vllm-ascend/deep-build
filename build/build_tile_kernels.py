@@ -9,14 +9,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-from common import format_version, load_manifest, run
+from common import load_manifest, package_version, run
 
 
 def build(src_dir: Path, out_dir: Path, patch_rev: str = "") -> Path:
     manifest = load_manifest()
     spec = manifest["packages"]["tile-kernels"]
     commit = subprocess.check_output(["git", "-C", str(src_dir), "rev-parse", "HEAD"], text=True).strip()
-    version = format_version(spec["base_version"], commit, patch_rev)
+    version = package_version(manifest, spec["base_version"], commit, patch_rev)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()

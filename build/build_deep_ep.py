@@ -12,7 +12,7 @@ from common import (
     base_abi_env,
     build_info_text,
     cann_home,
-    format_version,
+    package_version,
     load_manifest,
     repair_wheel,
     replace_exact,
@@ -41,7 +41,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         patches_applied.append("torch_npu_capture_compat.h")
 
     commit = subprocess.check_output(["git", "-C", str(src_dir), "rev-parse", "HEAD"], text=True).strip()
-    version = format_version(spec["base_version"], commit, patch_rev)
+    version = package_version(manifest, spec["base_version"], commit, patch_rev)
 
     with tempfile.TemporaryDirectory(prefix="build-deepep-") as tmp:
         work = Path(tmp)

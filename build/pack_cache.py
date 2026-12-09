@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from common import MANIFEST_PATH, load_manifest
+from common import MANIFEST_PATH, cache_version, load_manifest
 
 
 def _record_line(arcname: str, data: bytes) -> str:
@@ -138,6 +138,7 @@ def main() -> int:
     repo_manifest = load_manifest(args.manifest.resolve())
     release_tag = repo_manifest["release_tag"]
     cache_pkg = repo_manifest["cache_package"]
+    version = cache_version(repo_manifest)
 
     dg_dir = args.dg_dir.resolve()
     tl_dir = args.tl_dir.resolve()
@@ -153,7 +154,7 @@ def main() -> int:
 
     bundle_manifest = {
         "release_tag": release_tag,
-        "cache_package": cache_pkg,
+        "cache_package": {**cache_pkg, "version": version},
         "target": repo_manifest["target"],
         "model_profile": repo_manifest["model_profile"],
         "bisheng_version": bisheng_ver,
@@ -176,7 +177,7 @@ def main() -> int:
         whl = _pack_wheel(
             pkg_name=cache_pkg["name"],
             import_name=cache_pkg["import_name"],
-            version=cache_pkg["version"],
+            version=version,
             plat=repo_manifest["target"]["manylinux_plat"],
             bundle_manifest=bundle_manifest,
             files=files,

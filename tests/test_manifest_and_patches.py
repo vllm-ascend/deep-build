@@ -76,9 +76,39 @@ def test_version_formatting():
     sys.path.insert(0, str(REPO_ROOT / "build"))
     from common import format_version
 
-    assert format_version("0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7") == "0.1.6+gfd5d22d"
+    sha = "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7"
+    assert format_version("0.1.6", sha) == "0.1.6+gfd5d22d"
     assert format_version("0.1.6", "012345685e17d6b47bab5587a53cde4a7c3c7cf7") == "0.1.6+g0123456"
-    assert format_version("0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7", "r2") == "0.1.6+gfd5d22d.r2"
+    assert format_version("0.1.6", sha, "r2") == "0.1.6+gfd5d22d.r2"
+    assert (
+        format_version("0.1.6", sha, suffix="cann9.3.0.20261203200000")
+        == "0.1.6+gfd5d22d.cann9.3.0.20261203200000"
+    )
+    assert (
+        format_version("0.1.6", sha, "r2", suffix="cann9.3.0.20261203200000")
+        == "0.1.6+gfd5d22d.r2.cann9.3.0.20261203200000"
+    )
+
+
+def test_manifest_cann_suffix_and_cache_version():
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "build"))
+    from common import cache_version, cann_suffix, package_version, tilelang_tag
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    target = manifest["target"]
+    assert re.fullmatch(r"\d{14}", target["cann_build"])
+    assert cann_suffix(manifest) == f"cann{target['cann']}.{target['cann_build']}"
+    assert cann_suffix(manifest) == "cann9.3.0.20261203200000"
+    assert tilelang_tag(manifest) == "tl0115"
+    assert cache_version(manifest) == "26.12.0+cann9.3.0.20261203200000.tl0115"
+
+    for name, spec in manifest["packages"].items():
+        version = package_version(manifest, spec["base_version"], spec["commit"])
+        assert version == f"{spec['base_version']}+g{spec['commit'][:7]}.cann9.3.0.20261203200000", (
+            f"{name}: unexpected version {version}"
+        )
 
 
 def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
@@ -88,7 +118,9 @@ def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
     sys.path.insert(0, str(REPO_ROOT / "tests"))
     from test_wheel_abi import verify_wheel
 
-    empty_native = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl"
+    empty_native = (
+        tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl"
+    )
     with ZipFile(empty_native, "w") as zf:
         zf.writestr("deep_gemm/__init__.py", "")
     errs = verify_wheel(empty_native, max_glibc=(2, 35))

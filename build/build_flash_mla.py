@@ -18,7 +18,7 @@ from pathlib import Path
 from common import (
     build_info_text,
     cann_home,
-    format_version,
+    package_version,
     load_manifest,
     repair_wheel,
     run,
@@ -231,7 +231,7 @@ def build(flashmla_src: Path, deepinfer_src: Path, out_dir: Path, plat: str, pat
 
     fmla_rev = subprocess.check_output(["git", "-C", str(flashmla_src), "rev-parse", "HEAD"], text=True).strip()
     di_rev = subprocess.check_output(["git", "-C", str(deepinfer_src), "rev-parse", "HEAD"], text=True).strip()
-    version = format_version(spec["base_version"], fmla_rev, patch_rev)
+    version = package_version(manifest, spec["base_version"], fmla_rev, patch_rev)
 
     cann = cann_home()
     with tempfile.TemporaryDirectory(prefix="build-flashmla-") as tmp:

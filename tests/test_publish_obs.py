@@ -16,12 +16,12 @@ import publish_obs  # noqa: E402
 @pytest.mark.parametrize(
     ("filename", "expected"),
     [
-        ("deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl", "deep-gemm-ascend"),
-        ("deep_ep_ascend-1.1.0+ga161447-cp312-cp312-manylinux_2_35_aarch64.whl", "deep-ep-ascend"),
-        ("deep_select_ascend-1.0.0+gbfa4507-cp312-cp312-manylinux_2_35_aarch64.whl", "deep-select-ascend"),
-        ("flash_mla_ascend-0.1.0+gbfba1fd-py3-none-manylinux_2_35_aarch64.whl", "flash-mla-ascend"),
-        ("tile_kernels-2.2.0+g370fc7f-py3-none-any.whl", "tile-kernels"),
-        ("deep_jit_cache_a5-26.12.0+cann930-py3-none-manylinux_2_35_aarch64.whl", "deep-jit-cache-a5"),
+        ("deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl", "deep-gemm-ascend"),
+        ("deep_ep_ascend-1.1.0+ga161447.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl", "deep-ep-ascend"),
+        ("deep_select_ascend-1.0.0+gbfa4507.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl", "deep-select-ascend"),
+        ("flash_mla_ascend-0.1.0+gbfba1fd.cann9.3.0.20261203200000-py3-none-manylinux_2_35_aarch64.whl", "flash-mla-ascend"),
+        ("tile_kernels-2.2.0+g370fc7f.cann9.3.0.20261203200000-py3-none-any.whl", "tile-kernels"),
+        ("deep_jit_cache_a5-26.12.0+cann9.3.0.20261203200000.tl0115-py3-none-manylinux_2_35_aarch64.whl", "deep-jit-cache-a5"),
     ],
 )
 def test_canonical_project(filename: str, expected: str) -> None:
@@ -32,11 +32,11 @@ def test_object_key_uses_root_level_package_dir() -> None:
     key = publish_obs.object_key(
         "pypi/packages/ascend/repos/pypi",
         "deep-gemm-ascend",
-        "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl",
+        "deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl",
     )
     assert key == (
         "pypi/packages/ascend/repos/pypi/deep-gemm-ascend/"
-        "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl"
+        "deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl"
     )
 
 
@@ -57,7 +57,7 @@ def test_sha256_file(tmp_path: Path) -> None:
 
 
 def test_collect_wheels_accepts_matching_sha256sums(tmp_path: Path) -> None:
-    wheel = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl"
+    wheel = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl"
     wheel.write_bytes(b"wheel")
     digest = hashlib.sha256(b"wheel").hexdigest()
     (tmp_path / "SHA256SUMS").write_text(f"{digest}  {wheel.name}\n", encoding="utf-8")
@@ -65,7 +65,7 @@ def test_collect_wheels_accepts_matching_sha256sums(tmp_path: Path) -> None:
 
 
 def test_collect_wheels_rejects_sha256_mismatch(tmp_path: Path) -> None:
-    wheel = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl"
+    wheel = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl"
     wheel.write_bytes(b"wheel")
     (tmp_path / "SHA256SUMS").write_text(f"{'0' * 64}  {wheel.name}\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="SHA256 mismatch"):
@@ -73,7 +73,7 @@ def test_collect_wheels_rejects_sha256_mismatch(tmp_path: Path) -> None:
 
 
 def test_collect_wheels_rejects_wheel_missing_from_sha256sums(tmp_path: Path) -> None:
-    wheel = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_35_aarch64.whl"
+    wheel = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d.cann9.3.0.20261203200000-cp312-cp312-manylinux_2_35_aarch64.whl"
     wheel.write_bytes(b"wheel")
     (tmp_path / "SHA256SUMS").write_text(f"{'0' * 64}  other.whl\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="missing from SHA256SUMS"):
@@ -86,12 +86,12 @@ def test_collect_wheels_requires_at_least_one_wheel(tmp_path: Path) -> None:
 
 
 def test_dry_run_cli_does_not_require_obs_sdk(monkeypatch, tmp_path: Path, capsys) -> None:
-    wheel = tmp_path / "tile_kernels-2.2.0+g370fc7f-py3-none-any.whl"
+    wheel = tmp_path / "tile_kernels-2.2.0+g370fc7f.cann9.3.0.20261203200000-py3-none-any.whl"
     wheel.write_bytes(b"wheel")
     monkeypatch.setattr(sys, "argv", ["publish_obs.py", "--dist", str(tmp_path), "--dry-run"])
     assert publish_obs.main() == 0
     out = capsys.readouterr().out
-    assert "tile-kernels/tile_kernels-2.2.0+g370fc7f-py3-none-any.whl" in out
+    assert "tile-kernels/tile_kernels-2.2.0+g370fc7f.cann9.3.0.20261203200000-py3-none-any.whl" in out
 
 
 def test_env_or_treats_empty_string_as_unset(monkeypatch) -> None:
