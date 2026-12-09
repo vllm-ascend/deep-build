@@ -2,7 +2,7 @@
 """Pure-CPU offline precompilation of ALL DeepGEMM Ascend kernels for DSV4.1 A5 (EP8 & EP16, Prefill & Decode).
 
 Covers 100% of shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
-  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 32..16384, WoA/WoB 16..256)
+  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 32..16384, WoA/WoB 16..256 single-tile + >256 multi-tile up to 1024+)
   - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=192/256)
   - PR #24151: BF16 MegaMHC (+ FP8 routed & FP8 GEMM handoff, full 1..1024 + prefill buckets)
   - PR #24148: BF16 MegaGate (full 1..4096 step 16 + 1..1024) & FP8xFP4 MegaMoE
@@ -40,7 +40,8 @@ Q_A_WIDTH = 1280
 SWA_KV_WIDTH = 512
 MX_GROUP_SIZE = 32
 WO_TILE_ROWS = 16
-WO_MAX_ROWS = 256
+WO_SINGLE_TILE_MAX_ROWS = 256
+WO_MAX_ROWS = 1024
 
 # Full dense sweep of 1..1024 + prefill buckets to guarantee 0 misses on both aligned & unaligned batches
 MHC_ROWS = tuple(range(1, 1025)) + (1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384)
@@ -88,7 +89,10 @@ def _build_projection_tasks(dg):
 
         tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv))
 
-    for rows in range(WO_TILE_ROWS, WO_MAX_ROWS + 1, WO_TILE_ROWS):
+    # DeepGEMM instantiates v41f_wv_o_proj_kernel<min(aligned(m, 16), 256), m <= block_m>:
+    # 16 single-tile kernels (16..256, true) plus 1 multi-tile kernel (256, false) covering all m > 256 (e.g. 257..1024+).
+    wo_rows = (*range(WO_TILE_ROWS, WO_SINGLE_TILE_MAX_ROWS + 1, WO_TILE_ROWS), WO_MAX_ROWS)
+    for rows in wo_rows:
         def _wo(r=rows):
             with torch.device("meta"):
                 wa = (
