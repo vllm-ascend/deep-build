@@ -36,7 +36,7 @@ def test_workflow_uses_swr_ubuntu_cann_image() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     # The tag drives the wheel version suffix and is the default image.
     assert (
-        "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:"
+        "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:"
         "9.3.0_20261203200000-950-ubuntu22.04-py3.12"
     ) in text
     assert "scripts/parse_cann_image.py" in text

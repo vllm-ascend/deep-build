@@ -109,7 +109,7 @@ lacks the required C++20 support; `build/common.py` selects it ahead of the CANN
 `hcc` cross toolchain.
 
 The default image is
-`swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12`.
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12`.
 Override it with the `build_image` dispatch input. A trailing `@sha256:...`
 digest is optional and pins the pull to the exact manifest, but the tag must
 stay parseable.

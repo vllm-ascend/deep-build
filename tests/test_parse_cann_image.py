@@ -11,7 +11,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import parse_cann_image  # noqa: E402
 
-IMAGE = "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann"
+IMAGE = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann"
 
 
 @pytest.mark.parametrize(

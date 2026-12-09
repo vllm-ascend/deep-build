@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       build_image:
-        description: "Base image with CANN (Ubuntu 22.04, Python 3.12). Its tag is parsed for the wheel version suffix; a trailing @sha256 digest is optional. Defaults to the SWR cn-north-12 image."
+        description: "Base image with CANN (Ubuntu 22.04, Python 3.12). Its tag is parsed for the wheel version suffix; a trailing @sha256 digest is optional. Defaults to the SWR ap-southeast-1 image."
         required: false
-        default: "swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12"
+        default: "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12"
       publish_obs:
         description: "Also publish the built wheels to Huawei OBS"
         type: boolean
@@ -83,7 +83,7 @@ jobs:
       # The tag is the single source for the wheel version suffix. The inputs
       # context is empty for push events, so repeat the default reference as a
       # fallback. A trailing @sha256 digest may be appended to pin the pull.
-      BUILD_IMAGE: ${{ inputs.build_image || 'swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12' }}
+      BUILD_IMAGE: ${{ inputs.build_image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12' }}
     steps:
       - uses: actions/checkout@v4
       - name: Derive CANN baseline from image tag
