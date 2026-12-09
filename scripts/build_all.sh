@@ -91,28 +91,24 @@ python3 "$REPO_ROOT/build/precompile_tilelang.py" \
 python3 "$REPO_ROOT/build/precompile_deepgemm.py" \
   --cache-dir "$OUT_DIR/work/dg_jit" --workers "$WORKERS"
 
-echo "=== [5/6] Pack unified JIT cache wheel & archive and verify integrity ==="
-rm -f "$OUT_DIR/cache/"dsv41_jit_cache-*.tar.gz "$OUT_DIR/wheels/"deep_jit_cache_a5-*.whl
-RELEASE_TAG=$(python3 -c "import json; print(json.load(open('$REPO_ROOT/manifest.json'))['release_tag'])")
-CACHE_ARCHIVE="$OUT_DIR/cache/dsv41_jit_cache-${RELEASE_TAG}.tar.gz"
+echo "=== [5/6] Pack unified JIT cache wheel and verify integrity ==="
+rm -f "$OUT_DIR/wheels/"deep_jit_cache_a5-*.whl
 python3 "$REPO_ROOT/build/pack_cache.py" \
   --dg-dir "$OUT_DIR/work/dg_jit" \
   --tl-dir "$OUT_DIR/work/tilelang" \
   --ep-dir "$OUT_DIR/work/ep_jit" \
-  --wheel-out "$OUT_DIR/wheels" \
-  --out "$CACHE_ARCHIVE"
+  --wheel-out "$OUT_DIR/wheels"
 CACHE_WHEEL=$(ls "$OUT_DIR/wheels/"deep_jit_cache_a5-*.whl)
 python3 "$REPO_ROOT/tests/test_wheel_abi.py" --max-glibc 2.34 "$CACHE_WHEEL"
 python3 "$REPO_ROOT/tests/test_cache_integrity.py" "$CACHE_WHEEL"
-python3 "$REPO_ROOT/tests/test_cache_integrity.py" --no-dg-scan "$CACHE_ARCHIVE"
 
-echo "=== [6/6] Stage flat release directory & verify SHA256SUMS ==="
+echo "=== [6/6] Stage flat PyPI wheel release directory & verify SHA256SUMS ==="
 rm -rf "$OUT_DIR/release"
 mkdir -p "$OUT_DIR/release"
-cp -f "$OUT_DIR/wheels/"*.whl "$OUT_DIR/cache/"*.tar.gz "$OUT_DIR/release/"
+cp -f "$OUT_DIR/wheels/"*.whl "$OUT_DIR/release/"
 (
   cd "$OUT_DIR/release"
-  sha256sum *.whl *.tar.gz > SHA256SUMS
+  sha256sum *.whl > SHA256SUMS
   sha256sum -c SHA256SUMS
 )
 ls -lh "$OUT_DIR/release/"
