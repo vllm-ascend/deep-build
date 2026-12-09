@@ -15,36 +15,35 @@ This repository keeps `vllm-project/vllm-ascend` free of third-party deep-series
 ## Versioning & Release Artifacts
 
 Release tags follow upstream's `public-release-YY-MM` convention: `public-release-26-12-a5-cann9.3.0`.
-Wheel versions follow `<upstream_semver>+<7-char-commit-sha>` (aligned with upstream `DeepGEMM-Ascend` / `DeepEP-Ascend` / `DeepSelect`):
+Operator wheel versions follow PEP 440 `<upstream_semver>+g<7-char-commit-sha>` (aligned with `setuptools-scm` and `cannbotdsl` on the Ascend PyPI index, preventing PEP 440 leading-zero stripping on all-digit hashes):
 
-| Artifact | Version / Filename | Size | Upstream Repo & Commit |
+| Artifact | Version / Wheel Tag | Size | Upstream Repo & Commit |
 | :--- | :--- | :--- | :--- |
-| `deep-gemm-ascend` | `0.1.6+fd5d22d` (`cp312-manylinux_2_34_aarch64`) | 3.0 MiB | `deepseek-ai/DeepGEMM-Ascend@fd5d22d` |
-| `deep-ep-ascend` | `1.1.0+a161447` (`cp312-manylinux_2_34_aarch64`) | 3.1 MiB | `deepseek-ai/DeepEP-Ascend@a161447` |
-| `deep-select-ascend` | `1.0.0+bfa4507` (`cp312-manylinux_2_34_aarch64`) | 2.5 MiB | `deepseek-ai/DeepSelect@bfa4507` |
-| `flash-mla-ascend` | `0.1.0+bfba1fd` (`py3-none-manylinux_2_34_aarch64`) | 1.1 MiB | `deepseek-ai/FlashMLA@bfba1fd` + `DeepInfer@d585e65` |
-| `tile-kernels` | `2.2.0+370fc7f` (`py3-none-any`) | 266 KiB | `deepseek-ai/TileKernels@370fc7f` |
-| Unified JIT Cache | `dsv41_jit_cache-public-release-26-12-a5-cann9.3.0.tar.gz` | 11.93 MiB | **884 kernels**: `dg_jit` (549) + `tilelang` (195) + `ep_jit` (140) |
+| `deep-gemm-ascend` | `0.1.6+gfd5d22d` (`cp312-manylinux_2_34_aarch64`) | 3.0 MiB | `deepseek-ai/DeepGEMM-Ascend@fd5d22d` |
+| `deep-ep-ascend` | `1.1.0+ga161447` (`cp312-manylinux_2_34_aarch64`) | 3.1 MiB | `deepseek-ai/DeepEP-Ascend@a161447` |
+| `deep-select-ascend` | `1.0.0+gbfa4507` (`cp312-manylinux_2_34_aarch64`) | 2.5 MiB | `deepseek-ai/DeepSelect@bfa4507` |
+| `flash-mla-ascend` | `0.1.0+gbfba1fd` (`py3-none-manylinux_2_34_aarch64`) | 1.1 MiB | `deepseek-ai/FlashMLA@bfba1fd` + `DeepInfer@d585e65` |
+| `tile-kernels` | `2.2.0+g370fc7f` (`py3-none-any`) | 266 KiB | `deepseek-ai/TileKernels@370fc7f` |
+| `deep-jit-cache-a5` | `26.12.0+cann930` (`py3-none-manylinux_2_34_aarch64`) | 14.4 MiB | **884 kernels**: `dg_jit` (549) + `tilelang` (195) + `ep_jit` (140) |
 
-## Quick Install (Runtime)
+## Quick Install (Runtime — Huawei Cloud Ascend PyPI)
 
 ```bash
-TAG=public-release-26-12-a5-cann9.3.0
+# 1. Install all 6 prebuilt wheels (5 operators + unified precompiled JIT cache)
+PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi" \
+python3 -m pip install --no-deps \
+  "deep-gemm-ascend===0.1.6+gfd5d22d" \
+  "deep-ep-ascend===1.1.0+ga161447" \
+  "deep-select-ascend===1.0.0+gbfa4507" \
+  "flash-mla-ascend===0.1.0+gbfba1fd" \
+  "tile-kernels===2.2.0+g370fc7f" \
+  "deep-jit-cache-a5===26.12.0+cann930"
 
-# 1. Install all 5 prebuilt wheels
-pip install --no-deps \
-  deep_gemm_ascend-0.1.6+fd5d22d-cp312-cp312-manylinux_2_34_aarch64.whl \
-  deep_ep_ascend-1.1.0+a161447-cp312-cp312-manylinux_2_34_aarch64.whl \
-  deep_select_ascend-1.0.0+bfa4507-cp312-cp312-manylinux_2_34_aarch64.whl \
-  flash_mla_ascend-0.1.0+bfba1fd-py3-none-manylinux_2_34_aarch64.whl \
-  tile_kernels-2.2.0+370fc7f-py3-none-any.whl
-
-# 2. Unpack unified JIT cache (per-rank writable overlay recommended for DG_JIT / EP_JIT)
-mkdir -p /opt/deep-cache
-tar -xzf dsv41_jit_cache-${TAG}.tar.gz -C /opt/deep-cache
-export DG_JIT_CACHE_DIR=/tmp/dg_rw:/opt/deep-cache/dg_jit
-export EP_JIT_CACHE_DIR=/tmp/ep_rw:/opt/deep-cache/ep_jit
-export TILELANG_CACHE_DIR=/opt/deep-cache/tilelang
+# 2. Point runtime JIT cache dirs to the installed precompiled cache (writable overlay for DG_JIT / EP_JIT)
+CACHE_DIR=$(python3 -c "import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)")
+export DG_JIT_CACHE_DIR="/tmp/deep_gemm_jit:${CACHE_DIR}/dg_jit"
+export EP_JIT_CACHE_DIR="/tmp/deep_ep_jit:${CACHE_DIR}/ep_jit"
+export TILELANG_CACHE_DIR="${CACHE_DIR}/tilelang"
 ```
 
 ## Pure-CPU Build & Verification

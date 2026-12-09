@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from zipfile import ZipFile
 
 REQUIRED_DG_FAMILIES = {
     "bf16_gemm",
@@ -24,14 +25,21 @@ REQUIRED_DG_FAMILIES = {
 }
 
 
-def verify_tarball(tarball: Path, *, run_dg_scan: bool) -> None:
-    if not tarball.is_file():
-        raise FileNotFoundError(f"Cache tarball not found: {tarball}")
+def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
+    if not artifact.is_file():
+        raise FileNotFoundError(f"Cache artifact not found: {artifact}")
 
     with tempfile.TemporaryDirectory(prefix="verify-cache-") as tmp:
-        root = Path(tmp)
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(root, filter="data")
+        extract_root = Path(tmp)
+        if artifact.suffix == ".whl":
+            with ZipFile(artifact) as zf:
+                zf.extractall(extract_root)
+            root = extract_root / "deep_jit_cache_a5" / "cache"
+            assert (extract_root / "deep_jit_cache_a5" / "__init__.py").is_file()
+        else:
+            with tarfile.open(artifact, "r:gz") as tf:
+                tf.extractall(extract_root, filter="data")
+            root = extract_root
 
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         counts = manifest["counts"]
@@ -73,15 +81,15 @@ def verify_tarball(tarball: Path, *, run_dg_scan: bool) -> None:
                 check=True,
             )
 
-    print(f"[PASS] Unified JIT cache {tarball.name} verified cleanly!", flush=True)
+    print(f"[PASS] Unified JIT cache {artifact.name} verified cleanly!", flush=True)
 
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("tarball", type=Path)
+    p.add_argument("artifact", type=Path, help="Path to deep_jit_cache_a5-*.whl or dsv41_jit_cache-*.tar.gz")
     p.add_argument("--no-dg-scan", action="store_true")
     args = p.parse_args()
-    verify_tarball(args.tarball.resolve(), run_dg_scan=not args.no_dg_scan)
+    verify_bundle(args.artifact.resolve(), run_dg_scan=not args.no_dg_scan)
     return 0
 
 

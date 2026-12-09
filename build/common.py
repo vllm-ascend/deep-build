@@ -52,8 +52,8 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
 
 
 def format_version(base_version: str, commit: str, patch_rev: str = "") -> str:
-    """Return PEP 440 version aligned with upstream `<semver>+<7-char-sha>` convention."""
-    local = commit[:7]
+    """Return PEP 440 version `<semver>+g<7-char-sha>` (avoids numeric leading-zero stripping)."""
+    local = f"g{commit[:7]}"
     if patch_rev:
         local = f"{local}.{patch_rev}"
     return f"{base_version}+{local}"

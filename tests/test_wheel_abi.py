@@ -18,6 +18,7 @@ WHEEL_POLICIES = {
     "deep_select_ascend": {"expect_so": True, "allow_libstdcxx": False},
     "flash_mla_ascend": {"expect_so": True, "allow_libstdcxx": True},
     "tile_kernels": {"expect_so": False, "allow_libstdcxx": False},
+    "deep_jit_cache_a5": {"expect_so": True, "allow_libstdcxx": True},
 }
 
 ALLOWED_NEEDED_PATTERNS = (

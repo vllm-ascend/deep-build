@@ -55,8 +55,9 @@ def test_version_formatting():
     sys.path.insert(0, str(REPO_ROOT / "build"))
     from common import format_version
 
-    assert format_version("0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7") == "0.1.6+fd5d22d"
-    assert format_version("0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7", "r2") == "0.1.6+fd5d22d.r2"
+    assert format_version("0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7") == "0.1.6+gfd5d22d"
+    assert format_version("0.1.6", "012345685e17d6b47bab5587a53cde4a7c3c7cf7") == "0.1.6+g0123456"
+    assert format_version("0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7", "r2") == "0.1.6+gfd5d22d.r2"
 
 
 def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
@@ -66,7 +67,7 @@ def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
     sys.path.insert(0, str(REPO_ROOT / "tests"))
     from test_wheel_abi import verify_wheel
 
-    empty_native = tmp_path / "deep_gemm_ascend-0.1.6+fd5d22d-cp312-cp312-manylinux_2_34_aarch64.whl"
+    empty_native = tmp_path / "deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_34_aarch64.whl"
     with ZipFile(empty_native, "w") as zf:
         zf.writestr("deep_gemm/__init__.py", "")
     errs = verify_wheel(empty_native, max_glibc=(2, 34))
