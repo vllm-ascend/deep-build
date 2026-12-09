@@ -177,9 +177,12 @@ jobs:
   publish-obs:
     name: Publish wheels to Huawei OBS
     needs: l2-l3-cpu-build
-    # Tag pushes publish automatically once push triggers are re-enabled; a
-    # manual dispatch must opt in with the publish_obs input.
-    if: startsWith(github.ref, 'refs/tags/public-release-') && (github.event_name == 'push' || inputs.publish_obs)
+    # A manual dispatch publishes when the publish_obs input is ticked, on any
+    # ref; release-tag refs publish unconditionally (including tag pushes once
+    # push triggers are re-enabled).
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.publish_obs)
+      || startsWith(github.ref, 'refs/tags/public-release-')
     runs-on: ubuntu-24.04
     environment: ascend-pypi-release
     permissions:

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 sys.path.insert(0, str(REPO_ROOT / "build"))
 
 import publish_obs  # noqa: E402
@@ -92,6 +93,20 @@ def test_dry_run_cli_does_not_require_obs_sdk(monkeypatch, tmp_path: Path, capsy
     assert publish_obs.main() == 0
     out = capsys.readouterr().out
     assert "tile-kernels/tile_kernels-2.2.0+g370fc7f.cann9.3.0.20261203200000-py3-none-any.whl" in out
+
+
+def test_workflow_publishes_from_a_branch_dispatch_when_opted_in() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    # A manual dispatch must be able to publish from any ref when the user ticks
+    # publish_obs; release-tag refs publish unconditionally.
+    assert "(github.event_name == 'workflow_dispatch' && inputs.publish_obs)" in workflow
+    assert "startsWith(github.ref, 'refs/tags/public-release-')" in workflow
+    # The old gate required a release-tag ref even for manual dispatches, so
+    # publish_obs was silently ignored on a branch dispatch.
+    assert (
+        "startsWith(github.ref, 'refs/tags/public-release-') && "
+        "(github.event_name == 'push' || inputs.publish_obs)"
+    ) not in workflow
 
 
 def test_env_or_treats_empty_string_as_unset(monkeypatch) -> None:
