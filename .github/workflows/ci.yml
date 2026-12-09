@@ -1,5 +1,9 @@
 name: CI
 
+# Show the dispatch image in the Actions list so runs against different CANN
+# baselines are easy to tell apart. `inputs` is empty for tag pushes.
+run-name: ${{ inputs.build_image || 'SWR CANN 9.3.0 nightly' }} · ${{ github.ref_name }}
+
 on:
   # Push triggers stay disabled until the ARM64 hosted build passes end to end.
   # Re-enable this block once a tagged build succeeds.
@@ -77,6 +81,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # The 885-kernel JIT precompile takes ~60-120 min on 4 vCPU.
     timeout-minutes: 300
+    outputs:
+      # Shared with publish-obs so the artifact name can follow the CANN tag.
+      artifact_name: ${{ steps.artifact.outputs.name }}
     permissions:
       contents: write
     env:
@@ -88,6 +95,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Derive CANN baseline from image tag
         run: python3 scripts/parse_cann_image.py --image "$BUILD_IMAGE" --github-env "$GITHUB_ENV"
+      # Separate step: variables written to GITHUB_ENV are not visible inside
+      # the step that wrote them.
+      - name: Name the build artifact
+        id: artifact
+        run: echo "name=deep-build-a5-${DEEP_CANN_SUFFIX}" >> "$GITHUB_OUTPUT"
       - name: Resolve package selection
         env:
           INPUT_DEEP_GEMM: ${{ inputs.deep_gemm }}
@@ -166,7 +178,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: deep-build-a5-cann
+          name: ${{ steps.artifact.outputs.name }}
           path: dist/release/*
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/public-release-')
@@ -192,7 +204,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: deep-build-a5-cann
+          name: ${{ needs.l2-l3-cpu-build.outputs.artifact_name }}
           path: dist/release
       - uses: actions/setup-python@v5
         with:

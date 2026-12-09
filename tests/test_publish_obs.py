@@ -109,6 +109,29 @@ def test_workflow_publishes_from_a_branch_dispatch_when_opted_in() -> None:
     ) not in workflow
 
 
+def test_workflow_names_artifact_and_run_from_the_cann_image() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    # The artifact name tracks the parsed image suffix; publish-obs downloads
+    # the same artifact through the build job's output.
+    assert 'echo "name=deep-build-a5-${DEEP_CANN_SUFFIX}" >> "$GITHUB_OUTPUT"' in workflow
+    assert "artifact_name: ${{ steps.artifact.outputs.name }}" in workflow
+    assert (
+        "          name: ${{ steps.artifact.outputs.name }}\n"
+        "          path: dist/release/*"
+    ) in workflow
+    assert (
+        "          name: ${{ needs.l2-l3-cpu-build.outputs.artifact_name }}\n"
+        "          path: dist/release"
+    ) in workflow
+    assert "name: deep-build-a5-cann\n" not in workflow
+    # Run titles show the dispatched image so different CANN baselines are easy
+    # to tell apart in the Actions list.
+    assert (
+        "run-name: ${{ inputs.build_image || 'SWR CANN 9.3.0 nightly' }} · ${{ github.ref_name }}"
+        in workflow
+    )
+
+
 def test_env_or_treats_empty_string_as_unset(monkeypatch) -> None:
     monkeypatch.setenv("OBS_BUCKET", "")
     assert publish_obs.env_or("OBS_BUCKET", "fallback") == "fallback"
