@@ -78,6 +78,49 @@ if [ "$PM" = apt-get ]; then
   ensure_pkgs build-essential gcc-12 g++-12 cmake
 fi
 
+# C++20 <format> only exists in libstdc++ 13+. DeepGEMM's vendored DeepJIT and
+# DeepEP's csrc use std::format, so g++-12 is not enough for those builds.
+# jammy does not ship GCC 13; install it from the Ubuntu toolchain PPA. g++-12
+# stays installed for FlashMLA, whose host objects are linked by bisheng and
+# have historically been compiled with GCC 12.
+format_cxx_ok() {
+  local cxx=$1
+  command -v "$cxx" >/dev/null 2>&1 || return 1
+  printf '#include <format>\n' | "$cxx" -std=c++20 -x c++ -E - >/dev/null 2>&1
+}
+
+ensure_format_cxx() {
+  if format_cxx_ok g++-13 || format_cxx_ok g++-14; then
+    echo "[system deps OK] C++20 <format> compiler already present"
+    return 0
+  fi
+
+  if [ "$PM" != apt-get ]; then
+    echo "[system deps] ERROR: a C++ compiler with <format> (GCC 13+) is required" >&2
+    exit 1
+  fi
+
+  echo "[system deps] installing g++-13 from ppa:ubuntu-toolchain-r/test"
+  ensure_pkgs software-properties-common gnupg dirmngr
+  if ! add-apt-repository -y ppa:ubuntu-toolchain-r/test; then
+    echo "[system deps] ERROR: could not add ppa:ubuntu-toolchain-r/test" >&2
+    exit 1
+  fi
+  APT_UPDATED=0
+  apt-get -o DPkg::Lock::Timeout=120 update -y
+  APT_UPDATED=1
+  ensure_pkgs gcc-13 g++-13
+  if ! format_cxx_ok g++-13; then
+    echo "[system deps] ERROR: g++-13 is installed but <format> is still missing" >&2
+    exit 1
+  fi
+  echo "[system deps OK] g++-13 installed"
+}
+
+if [ "$PM" = apt-get ]; then
+  ensure_format_cxx
+fi
+
 # Headers used by the DeepEP / DeepGEMM offline builds (mirrors the vllm-ascend
 # A5 Dockerfile). Harmless on images that already provide them.
 if [ "$PM" = apt-get ]; then

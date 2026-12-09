@@ -26,7 +26,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
     release_tag = manifest["release_tag"]
 
     cann = cann_home()
-    env = base_abi_env(cann)
+    env = base_abi_env(cann, require_format=True)
     for key in [k for k in env if k.startswith("DG_JIT_")]:
         del env[key]
     env.pop("DG_SKIP_BUILD", None)

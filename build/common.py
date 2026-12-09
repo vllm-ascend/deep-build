@@ -136,37 +136,81 @@ def cann_home() -> Path:
     raise RuntimeError("CANN toolkit not found; source set_env.sh first.")
 
 
-def select_cxx20_compiler(cann: Path) -> tuple[str, bool]:
-    """Return (cxx_path, is_hcc_cross_toolchain)."""
+CXX_PATH_CANDIDATES = (
+    Path("/opt/openEuler/gcc-toolset-14/root/usr/bin/g++"),
+    Path("/opt/rh/gcc-toolset-14/root/usr/bin/g++"),
+    Path("/opt/rh/gcc-toolset-13/root/usr/bin/g++"),
+    Path("/usr/bin/g++-12"),
+    Path("/usr/bin/g++-13"),
+    Path("/usr/bin/g++-14"),
+)
+CXX_NAME_CANDIDATES = ("g++-14", "g++-13", "g++-12")
+
+
+def compiler_supports_format(cxx: str) -> bool:
+    """Return True if *cxx* can find the C++20 ``<format>`` header.
+
+    libstdc++ only ships ``<format>`` from GCC 13 onwards, so GCC 12 (the
+    jammy toolchain) cannot compile DeepJIT/DeepEP even with ``-std=c++20``.
+    """
+    try:
+        proc = subprocess.run(
+            [cxx, "-std=c++20", "-x", "c++", "-E", "-"],
+            input="#include <format>\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
+def select_cxx20_compiler(cann: Path, *, require_format: bool = False) -> tuple[str, bool]:
+    """Return (cxx_path, is_hcc_cross_toolchain).
+
+    ``require_format`` filters out compilers whose standard library lacks the
+    C++20 ``<format>`` header. DeepGEMM and DeepEP need it; FlashMLA does not,
+    so it keeps the historical GCC 12 preference.
+    """
+    sdk_cxx = cann / "tools/hcc/bin/aarch64-target-linux-gnu-g++"
     if env_cxx := os.environ.get("CXX"):
-        sdk_cxx = cann / "tools/hcc/bin/aarch64-target-linux-gnu-g++"
         is_hcc = sdk_cxx.is_file() and Path(env_cxx).resolve() == sdk_cxx.resolve()
+        if require_format and not compiler_supports_format(env_cxx):
+            raise RuntimeError(
+                f"CXX={env_cxx} does not provide the C++20 <format> header; "
+                "install g++-13 and point CXX at it (or unset CXX)"
+            )
         return env_cxx, is_hcc
 
-    sdk_cxx = cann / "tools/hcc/bin/aarch64-target-linux-gnu-g++"
-    for candidate in (
-        Path("/opt/openEuler/gcc-toolset-14/root/usr/bin/g++"),
-        Path("/opt/rh/gcc-toolset-14/root/usr/bin/g++"),
-        Path("/opt/rh/gcc-toolset-13/root/usr/bin/g++"),
-        Path("/usr/bin/g++-12"),
-    ):
-        if candidate.is_file():
+    candidates: list[Path] = [path for path in CXX_PATH_CANDIDATES if path.is_file()]
+    for name in CXX_NAME_CANDIDATES:
+        if found := shutil.which(name):
+            path = Path(found)
+            if path not in candidates:
+                candidates.append(path)
+
+    for candidate in candidates:
+        if not require_format or compiler_supports_format(str(candidate)):
             return str(candidate), False
 
-    for name in ("g++-14", "g++-13", "g++-12"):
-        if found := shutil.which(name):
-            return found, False
-
     if platform.machine() == "aarch64" and sdk_cxx.is_file():
-        return str(sdk_cxx), True
+        if not require_format or compiler_supports_format(str(sdk_cxx)):
+            return str(sdk_cxx), True
+
+    if require_format:
+        raise RuntimeError(
+            "no C++ compiler with the C++20 <format> header found; "
+            "run scripts/install_system_deps.sh (installs g++-13)"
+        )
 
     return shutil.which("g++") or "g++", False
 
 
-def base_abi_env(cann: Path) -> dict[str, str]:
+def base_abi_env(cann: Path, *, require_format: bool = False) -> dict[str, str]:
     """Build environment with private static libstdc++ and clean C++20 settings."""
     env = os.environ.copy()
-    cxx, is_hcc = select_cxx20_compiler(cann)
+    cxx, is_hcc = select_cxx20_compiler(cann, require_format=require_format)
     env["CXX"] = cxx
     if is_hcc:
         cc = str(Path(cxx).with_name("aarch64-target-linux-gnu-gcc"))

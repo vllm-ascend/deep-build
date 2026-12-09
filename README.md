@@ -7,8 +7,8 @@ This repository keeps `vllm-project/vllm-ascend` free of third-party deep-series
 ## Target Matrix
 
 - **Hardware**: Ascend 950DT (`Ascend950DT_9582`, `dav-3510`, 32 AICore / 64 VecCore)
-- **Toolchain**: CANN `9.3.0`, Python `3.12`, PyTorch `2.13.0` (`cxx11_abi=True`), `torch-npu 2.13.0`, `tilelang 0.1.15`
-- **Runtime ABI**: `manylinux_2_35_aarch64` (`glibc >= 2.35`, `GLIBCXX >= 3.4.30`). Ubuntu 22.04 and openEuler 24.03 images are supported; glibc 2.34 images are no longer supported.
+- **Toolchain**: CANN `9.3.0`, Python `3.12`, PyTorch `2.13.0` (`cxx11_abi=True`), `torch-npu 2.13.0`, `tilelang 0.1.15`, GCC `13` (C++20 `<format>`)
+- **Runtime ABI**: `manylinux_2_35_aarch64` (`glibc >= 2.35`, `GLIBCXX <= 3.4.30`). Ubuntu 22.04 and openEuler 24.03 images are supported; glibc 2.34 images are no longer supported.
 - **Model Profile**: DeepSeek-V4.1-Flash
   - **Prefill**: `EP8` (up to `max_num_batched_tokens=8192`, single-card ops up to `16384`)
   - **Decode**: `EP8 / EP16 / EP32 / EP64 / EP128` (up to `max_num_batched_tokens=2048`, including DSpark `shared_base=True` and EDP row-sharded Engram)
@@ -105,8 +105,12 @@ the RDMA/NUMA/hiredis headers and `libdw-dev` / `libelf-dev` on that image:
 DeepGEMM-Ascend compiles DeepJIT, whose `exception.hpp` includes
 `<elfutils/libdwfl.h>`. `libdw` is `dlopen`ed at runtime, so nothing is linked
 into the wheels. The script installs `g++-12` because jammy's default `g++` 11
-lacks the required C++20 support; `build/common.py` selects it ahead of the CANN
-`hcc` cross toolchain.
+is too old, and `g++-13` from `ppa:ubuntu-toolchain-r/test` because DeepGEMM's
+vendored DeepJIT and DeepEP's `csrc` use the C++20 `<format>` header, which
+libstdc++ only ships from GCC 13. `build/common.py` probes that header and picks
+`g++-13` for those builds; FlashMLA keeps `g++-12` because it does not use
+`<format>` and its host objects are linked by `bisheng`. The wheels still
+statically link libstdc++, so the `GLIBCXX 3.4.30` runtime cap is unchanged.
 
 The default image is
 `swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12`.

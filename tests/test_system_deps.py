@@ -30,6 +30,11 @@ def test_script_supports_ubuntu_apt_images() -> None:
     # g++ 11 on jammy is too old for the C++20 sources; g++-12 is explicit.
     assert "gcc-12" in text
     assert "g++-12" in text
+    # DeepGEMM/DeepEP need <format>, which libstdc++ only ships from GCC 13.
+    assert "gcc-13" in text
+    assert "g++-13" in text
+    assert "ppa:ubuntu-toolchain-r/test" in text
+    assert "#include <format>" in text
 
 
 def test_workflow_uses_swr_ubuntu_cann_image() -> None:
@@ -61,6 +66,9 @@ def test_build_all_preflight_accepts_injected_cann_baseline() -> None:
     # (9.3.0.P253), so the preflight must compare the numeric core.
     assert "cann_version_core(expected_cann)" in text
     assert "cann_version_core(cann_ver)" in text
+    # DeepGEMM/DeepEP need C++20 <format>; fail before the long build if the
+    # selected compiler lacks it.
+    assert "select_cxx20_compiler(cann_home(), require_format=True)" in text
 
 
 def test_workflow_installs_system_deps_before_building() -> None:

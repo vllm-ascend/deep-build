@@ -90,7 +90,7 @@ if "DEEP_CANN_BUILD" in os.environ:
 else:
     expected_build = tgt.get("cann_build") or ""
 sys.path.insert(0, str(Path(os.environ["REPO_ROOT"]) / "build"))
-from common import cann_version_core
+from common import cann_home, cann_version_core, select_cxx20_compiler
 
 # The image tag only pins X.Y.Z; the installed toolkit also carries a patch
 # suffix (e.g. 9.3.0.P253), so compare the numeric core rather than the string.
@@ -100,6 +100,14 @@ assert actual_core == expected_core, (
     f"CANN core mismatch: image tag expects {expected_cann!r} "
     f"(core {expected_core}), container reports {cann_ver!r} (core {actual_core})"
 )
+
+# DeepGEMM/DeepEP need C++20 <format>, which libstdc++ only ships from GCC 13.
+# Fail here instead of ten minutes into the build with "fatal error: format".
+try:
+    cxx, _ = select_cxx20_compiler(cann_home(), require_format=True)
+except RuntimeError as exc:
+    raise SystemExit(f"[PREFLIGHT ERROR] {exc}")
+print(f"[PREFLIGHT] C++ compiler: {cxx}")
 if (expected_cann, expected_build) != (tgt["cann"], tgt.get("cann_build") or ""):
     print(
         f"[PREFLIGHT] CANN baseline from environment: {expected_cann} "

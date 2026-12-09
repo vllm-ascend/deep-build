@@ -154,7 +154,7 @@ jobs:
               echo "== toolchain =="
               python3 --version
               ldd --version 2>&1 | head -1 || true
-              g++-12 --version 2>&1 | head -1 || g++ --version 2>&1 | head -1 || true
+              g++-13 --version 2>&1 | head -1 || g++-12 --version 2>&1 | head -1 || g++ --version 2>&1 | head -1 || true
               bisheng --version 2>&1 | head -1 || true
               bash scripts/build_all.sh
             '
