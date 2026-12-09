@@ -55,10 +55,42 @@ def fetch_repo(repo_url: str, commit: str, dst: Path, submodules: list[str]) -> 
         run(["git", "-C", str(dst), "submodule", "update", "--init", "--depth", "1", "--", *submodules])
 
 
+PKG_SOURCES = {
+    "deep-gemm-ascend": ("DeepGEMM-Ascend",),
+    "deep-ep-ascend": ("DeepEP-Ascend",),
+    "deep-select-ascend": ("DeepSelect",),
+    "flash-mla-ascend": ("FlashMLA", "DeepInfer"),
+    "tile-kernels": ("TileKernels",),
+    "deep-jit-cache-a5": (
+        "DeepGEMM-Ascend",
+        "DeepEP-Ascend",
+        "DeepSelect",
+        "FlashMLA",
+        "TileKernels",
+        "DeepInfer",
+    ),
+}
+
+
+def selected_folders(packages: str) -> set[str]:
+    """Map a comma-separated package list to the source folders that must be fetched."""
+    if not packages.strip():
+        return set().union(*PKG_SOURCES.values())
+    wanted = {p.strip() for p in packages.split(",") if p.strip()}
+    unknown = wanted - PKG_SOURCES.keys()
+    if unknown:
+        raise SystemExit(f"Unknown package(s): {sorted(unknown)}; valid: {sorted(PKG_SOURCES)}")
+    folders: set[str] = set()
+    for pkg in wanted:
+        folders.update(PKG_SOURCES[pkg])
+    return folders
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     p.add_argument("--src-dir", type=Path, required=True)
+    p.add_argument("--packages", default="", help="Comma-separated packages to fetch (empty = all six)")
     p.add_argument("--verify-only", action="store_true", help="Offline mode: verify existing SRC_DIR matches pinned commits")
     args = p.parse_args()
 
@@ -67,6 +99,7 @@ def main() -> int:
     if not args.verify_only:
         src_dir.mkdir(parents=True, exist_ok=True)
 
+    folders = selected_folders(args.packages)
     pkgs = manifest["packages"]
     mapping = {
         "DeepGEMM-Ascend": pkgs["deep-gemm-ascend"],
@@ -75,19 +108,26 @@ def main() -> int:
         "FlashMLA": pkgs["flash-mla-ascend"],
         "TileKernels": pkgs["tile-kernels"],
     }
+    fetched = 0
     for folder, spec in mapping.items():
+        if folder not in folders:
+            continue
         if args.verify_only:
             verify_repo(spec["commit"], src_dir / folder, spec.get("submodules", []))
         else:
             fetch_repo(spec["repo"], spec["commit"], src_dir / folder, spec.get("submodules", []))
+        fetched += 1
 
-    fmla = pkgs["flash-mla-ascend"]
-    if args.verify_only:
-        verify_repo(fmla["deepinfer_commit"], src_dir / "DeepInfer", [])
-        print(f"Verified all 6 pinned upstream sources in {src_dir}")
-    else:
-        fetch_repo(fmla["deepinfer_repo"], fmla["deepinfer_commit"], src_dir / "DeepInfer", [])
-        print(f"Fetched all 6 pinned upstream sources into {src_dir}")
+    if "DeepInfer" in folders:
+        fmla = pkgs["flash-mla-ascend"]
+        if args.verify_only:
+            verify_repo(fmla["deepinfer_commit"], src_dir / "DeepInfer", [])
+        else:
+            fetch_repo(fmla["deepinfer_repo"], fmla["deepinfer_commit"], src_dir / "DeepInfer", [])
+        fetched += 1
+
+    verb = "Verified" if args.verify_only else "Fetched"
+    print(f"{verb} {fetched} pinned upstream source(s) in {src_dir}")
     return 0
 
 

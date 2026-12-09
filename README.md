@@ -46,13 +46,125 @@ export EP_JIT_CACHE_DIR="/tmp/deep_ep_jit:${CACHE_DIR}/ep_jit"
 export TILELANG_CACHE_DIR="${CACHE_DIR}/tilelang"
 ```
 
+## Publishing to Huawei OBS
+
+Wheels are published to the Huawei OBS bucket that backs
+`https://repo.huaweicloud.com/ascend/repos/pypi`. Each wheel goes to a root-level
+PEP 503 project directory:
+
+```
+pypi/packages/ascend/repos/pypi/<project>/<wheel-file>
+```
+
+For example:
+
+```
+pypi/packages/ascend/repos/pypi/deep-gemm-ascend/deep_gemm_ascend-0.1.6+gfd5d22d-cp312-cp312-manylinux_2_34_aarch64.whl
+```
+
+Local dry-run and upload:
+
+```bash
+export OBS_ACCESS_KEY_ID=...
+export OBS_SECRET_ACCESS_KEY=...
+
+python3 build/publish_obs.py --dist dist/release --dry-run
+python3 build/publish_obs.py --dist dist/release
+```
+
+Defaults: bucket `ascend-artifcat-packages`, endpoint
+`https://obs.cn-north-4.myhuaweicloud.com`, prefix
+`pypi/packages/ascend/repos/pypi`. Override them with `--bucket`, `--endpoint`,
+`--prefix`, or the `OBS_BUCKET`, `OBS_ENDPOINT`, `OBS_PYPI_PREFIX` environment
+variables (an empty value falls back to the default).
+
+Upload semantics:
+
+- Only `*.whl` files are uploaded. The JIT cache ships as the `deep_jit_cache_a5`
+  wheel; no separate `.tar.gz` archive is produced.
+- Each wheel is hashed and checked against `SHA256SUMS` before uploading.
+- The sha256 is stored in the object's `x-obs-meta-sha256` metadata. On re-runs the
+  remote metadata is compared: identical → `skip`, different or missing → the
+  upload fails so a stale wheel is never silently kept. Re-run with `--overwrite`
+  (or tick `overwrite` on a manual dispatch) to replace it.
+- Version strings embed the pinned commit (`+g<sha>`), so a new commit produces a
+  new filename and the previous wheel stays in the bucket. Nothing is ever deleted;
+  consumers should pin with `===`.
+
+CI publishes only on `public-release-*` tags (or a manual dispatch with
+`publish_obs` enabled). It uses the `ascend-pypi-release` environment and the
+`OBS_ACCESS_KEY_ID` / `OBS_SECRET_ACCESS_KEY` secrets.
+
+The L2/L3 build job runs on the free GitHub-hosted `ubuntu-24.04-arm` runner. It
+first frees ~30 GB of disk (`jlumbroso/free-disk-space`), then pulls a CANN 9.3.0
+manylinux_2_34 image and installs the pinned `torch` / `torch-npu` / `tilelang`
+via `build/install_deps.py` (versions come from `manifest.json`, not the
+workflow). Override the image with the `build_image` dispatch input or the
+`DEEP_BUILD_IMAGE` repository variable; the default is
+`quay.io/ascend/manylinux:9.3.0-beta.2-950-manylinux_2_34-py3.12`.
+
+### Building a subset of the packages
+
+`scripts/build_all.sh` builds all six artifacts by default. To rebuild only some
+of them, pass a comma-separated `PACKAGES` list, either locally or through the
+`packages` dispatch input:
+
+```bash
+# Locally
+PACKAGES=deep-gemm-ascend bash scripts/build_all.sh
+PACKAGES=tile-kernels,deep-select-ascend bash scripts/build_all.sh
+```
+
+Valid names: `deep-gemm-ascend`, `deep-ep-ascend`, `deep-select-ascend`,
+`flash-mla-ascend`, `tile-kernels`, `deep-jit-cache-a5`. Behaviour when a subset
+is selected:
+
+- Only the pinned sources needed by the selected packages are fetched.
+- The strict ABI gate still runs on whatever wheels were produced.
+- The `test_clean_import` gate is skipped, because it imports all five operator
+  wheels at once.
+- `deep-jit-cache-a5` still requires all five operator wheels in `dist/wheels`;
+  if they were not built in the same run, the script fails with a clear error
+  rather than packing a cache that is missing kernels.
+
+The `tile-kernels` wheel is pure Python (`py3-none-any`), so it can be built
+without the CANN image by calling the builder directly:
+`python3 build/build_tile_kernels.py --src src/TileKernels --out dist/wheels`.
+`build_all.sh` itself always starts with the full toolchain preflight, so within
+that script the CANN image is still required.
+
+> **Note:** the `push` trigger in `ci.yml` is currently commented out until a
+> tagged build passes end to end. Until it is re-enabled, run the pipeline with
+> **Actions → CI → Run workflow** on any branch (to validate the build) or on the
+> release tag (to build, publish a GitHub Release, and optionally push to OBS
+> with `publish_obs` ticked). Builds for the same tag are serialized by a
+> `concurrency` group so two runs never race on OBS; tick `overwrite` only when
+> re-uploading a rebuilt wheel that keeps the same filename.
+
+After the mirror sync, verify with (the platform flags are required when running
+on a non-AArch64 host, otherwise pip reports `No matching distribution`):
+
+```bash
+python3 -m pip index versions deep-gemm-ascend \
+  --index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+  --platform manylinux_2_34_aarch64 \
+  --python-version 3.12 \
+  --implementation cp \
+  --abi cp312
+```
+
 ## Pure-CPU Build & Verification
 
 No `/dev/davinci*` hardware is required for building wheels or precompiling JIT caches (~16.5 min end-to-end on 16 CPU cores):
 
 ```bash
+# Dependencies, pinned by manifest.json (aarch64 CPU, no NPU driver needed):
+python3 build/install_deps.py
+python3 build/install_deps.py --dry-run   # print the pip command without running it
+
 # Inside a CANN 9.3.0 + Python 3.12 + PyTorch 2.13 CPU container:
-bash scripts/build_all.sh
+bash scripts/build_all.sh                                  # all six artifacts
+PACKAGES=deep-gemm-ascend bash scripts/build_all.sh        # just one wheel
 
 # Air-gapped / pre-populated source tree mode (verifies all 6 pinned commits):
 SKIP_FETCH=1 SRC_DIR=/path/to/src OUT_DIR=/path/to/out WORKERS=16 bash scripts/build_all.sh
@@ -60,7 +172,7 @@ SKIP_FETCH=1 SRC_DIR=/path/to/src OUT_DIR=/path/to/out WORKERS=16 bash scripts/b
 
 ### Verification Tiers & Real A5 Results
 
-- **L1 (`tests/test_manifest_and_patches.py`)**: Manifest schema, pinned 40-char SHAs, patch presence, Python syntax (`pytest`).
+- **L1 (`tests/test_manifest_and_patches.py`, `tests/test_publish_obs.py`, `tests/test_install_deps.py`, `tests/test_package_selection.py`)**: Manifest schema, pinned 40-char SHAs, patch presence, Python syntax, OBS key/metadata logic, dependency pins, and package-selection consistency (`pytest`).
 - **L2 (`tests/test_wheel_abi.py`, `tests/test_clean_import.py`)**: Strict ELF checks (`AArch64`, `GLIBC <= 2.34`, `GLIBCXX <= 3.4.29`, no absolute `RUNPATH`, private static `libstdc++`, no vendored CANN/Torch runtime libs) + pure-CPU clean import.
 - **L3 (`tests/test_cache_integrity.py`)**: Verifies all 3 cache subdirectories (`dg_jit/`, `tilelang/`, `ep_jit/`), non-empty binaries, and pure-CPU `set_projection_cache_only(True)` scan.
 - **L4 (`tests/test_a5_npu_smoke.py` + Real A5 E2E)**: Verified on real `Ascend950DT_9582` (`dav-3510`, CANN `9.3.0`) with `DeepSeek-V4.1-Flash`:

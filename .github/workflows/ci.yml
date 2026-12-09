@@ -1,17 +1,37 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-    tags: ["public-release-*"]
+  # Push triggers stay disabled until the ARM64 hosted build passes end to end.
+  # Re-enable this block once a tagged build succeeds.
+  # push:
+  #   branches: [main]
+  #   tags: ["public-release-*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
     inputs:
       build_image:
-        description: "Base container image with CANN 9.3.0 + torch/torch-npu + tilelang"
+        description: "Base image with CANN 9.3.0 (manylinux_2_34, Python 3.12). Leave empty to use vars.DEEP_BUILD_IMAGE or the default quay.io/ascend/manylinux image."
         required: false
         default: ""
+      publish_obs:
+        description: "Also publish the built wheels to Huawei OBS"
+        type: boolean
+        default: false
+      overwrite:
+        description: "Overwrite existing OBS objects (only for re-uploading a rebuilt wheel with the same filename)"
+        type: boolean
+        default: false
+      packages:
+        description: "Comma-separated packages to build (empty = all six). deep-jit-cache-a5 requires the other five wheels."
+        required: false
+        default: ""
+
+# Serialize builds for the same tag so two runs never race on OBS / Release
+# uploads. Non-tag runs (PRs, branch dispatches) get a unique group and run freely.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   l1-static-checks:
@@ -25,37 +45,68 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --quiet pytest
       - name: Run L1 unit tests
-        run: pytest -sv tests/test_manifest_and_patches.py
+        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_package_selection.py
 
   l2-l3-cpu-build:
     name: L2/L3 Pure-CPU Wheels & JIT Cache Build
     needs: l1-static-checks
-    if: startsWith(github.ref, 'refs/tags/public-release-') || (github.event_name == 'workflow_dispatch' && inputs.build_image != '')
-    runs-on: [self-hosted, linux, ARM64]
+    # Tag pushes run the full build. A manual dispatch runs it on any ref so the
+    # ARM64 pipeline can be exercised on main before cutting a release tag.
+    if: startsWith(github.ref, 'refs/tags/public-release-') || github.event_name == 'workflow_dispatch'
+    # GitHub-hosted free ARM64 runner (4 vCPU / 16 GB RAM / ~72 GB root disk).
+    runs-on: ubuntu-24.04-arm
+    # The 885-kernel JIT precompile takes ~60-120 min on 4 vCPU.
+    timeout-minutes: 300
     permissions:
       contents: write
+    env:
+      BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE || 'quay.io/ascend/manylinux:9.3.0-beta.2-950-manylinux_2_34-py3.12' }}
     steps:
       - uses: actions/checkout@v4
+      # The CANN image is ~6.4 GB compressed (~15 GB unpacked). Removing the
+      # preinstalled SDKs/toolcache frees ~30 GB so the pull and build fit.
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: true
+          docker-images: true
+          swap-storage: false
       - name: Verify release tag matches manifest.json
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           TAG="${GITHUB_REF_NAME}"
           EXPECTED=$(python3 -c "import json; print(json.load(open('manifest.json'))['release_tag'])")
           test "$TAG" = "$EXPECTED" || { echo "Tag $TAG != manifest release_tag $EXPECTED"; exit 1; }
-      - name: Build wheels and JIT cache inside CPU container
-        env:
-          BUILD_IMAGE: ${{ inputs.build_image || vars.DEEP_BUILD_IMAGE }}
+      - name: Show runner capacity
         run: |
-          test -n "$BUILD_IMAGE"
+          uname -m
+          nproc
+          free -h
+          df -h /
+      - name: Pull CANN build image
+        run: docker pull "$BUILD_IMAGE"
+      - name: Build wheels and JIT cache inside CPU container
+        run: |
+          # The image entrypoint already sources the CANN/ATB set_env.sh files,
+          # so plain `bash -c` inherits bisheng, ASCEND_HOME_PATH, etc.
+          # MAX_JOBS is capped below nproc to keep peak memory under 16 GB.
           docker run --rm --security-opt seccomp=unconfined \
             -v "$PWD:/repo" \
             -w /repo \
+            -e MAX_JOBS=2 \
+            -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            -e PACKAGES="${{ inputs.packages }}" \
             "$BUILD_IMAGE" \
             bash -c '
               set -euo pipefail
-              python3 -m pip install -q auditwheel patchelf tree-sitter==0.25.2 tree-sitter-cpp==0.23.4
+              python3 build/install_deps.py
               bash scripts/build_all.sh
             '
+      # The container runs as root; hand the workspace back to the runner user
+      # or the post-job checkout cleanup fails with permission errors.
+      - name: Restore workspace ownership
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -66,3 +117,40 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/release/*
+
+  publish-obs:
+    name: Publish wheels to Huawei OBS
+    needs: l2-l3-cpu-build
+    # Tag pushes publish automatically once push triggers are re-enabled; a
+    # manual dispatch must opt in with the publish_obs input.
+    if: startsWith(github.ref, 'refs/tags/public-release-') && (github.event_name == 'push' || inputs.publish_obs)
+    runs-on: ubuntu-24.04
+    environment: ascend-pypi-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: deep-build-a5-cann930
+          path: dist/release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install OBS SDK
+        run: python3 -m pip install --quiet esdk-obs-python
+      - name: Upload wheels to OBS
+        env:
+          OBS_ACCESS_KEY_ID: ${{ secrets.OBS_ACCESS_KEY_ID }}
+          OBS_SECRET_ACCESS_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
+          OBS_BUCKET: ${{ vars.OBS_BUCKET }}
+          OBS_ENDPOINT: ${{ vars.OBS_ENDPOINT }}
+          OBS_PYPI_PREFIX: ${{ vars.OBS_PYPI_PREFIX }}
+          OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          ARGS=(--dist dist/release)
+          if [ "${OVERWRITE}" = "true" ]; then
+            ARGS+=(--overwrite)
+          fi
+          python3 build/publish_obs.py "${ARGS[@]}"

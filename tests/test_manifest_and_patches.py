@@ -24,6 +24,7 @@ def test_manifest_schema_and_commits():
     assert target["npu_arch"] == "dav-3510"
     assert target["num_aicore_cores"] == 32
     assert target["num_vec_cores"] == 64
+    assert target["torch_npu"].startswith(target["torch"]), "torch_npu must track the torch pin"
 
     model = manifest["model_profile"]
     assert model["prefill_ep_sizes"] == [8]

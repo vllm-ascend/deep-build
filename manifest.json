@@ -10,6 +10,7 @@
     "cann": "9.3.0",
     "python": "3.12",
     "torch": "2.13.0",
+    "torch_npu": "2.13.0.post1",
     "tilelang": "0.1.15",
     "manylinux_plat": "manylinux_2_34_aarch64",
     "max_glibc": "2.34",
