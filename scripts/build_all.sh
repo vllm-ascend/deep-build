@@ -91,6 +91,14 @@ print(
 )
 PY
 
+# DeepGEMM-Ascend compiles DeepJIT, whose exception.hpp includes
+# <elfutils/libdwfl.h>. Fail here instead of ten minutes into the build.
+if wants deep-gemm-ascend && [ ! -f /usr/include/elfutils/libdwfl.h ]; then
+  echo "[PREFLIGHT ERROR] /usr/include/elfutils/libdwfl.h is missing;" \
+       "run scripts/install_system_deps.sh (elfutils-devel) in the container" >&2
+  exit 1
+fi
+
 echo "=== [1/6] Fetch pinned upstream sources ==="
 FETCH_ARGS=(--src-dir "$SRC_DIR" --packages "$PACKAGES")
 if [ "${SKIP_FETCH:-0}" = "1" ]; then

@@ -99,7 +99,12 @@ The L2/L3 build job runs on the free GitHub-hosted `ubuntu-24.04-arm` runner. It
 first frees ~30 GB of disk (`jlumbroso/free-disk-space`), then pulls a CANN 9.3.0
 manylinux_2_34 image and installs the pinned `torch` / `torch-npu` / `tilelang`
 via `build/install_deps.py` (versions come from `manifest.json`, not the
-workflow). Override the image with the `build_image` dispatch input or the
+workflow). Inside the container it also installs `elfutils-devel` /
+`elfutils-libelf-devel` and `ninja` via `scripts/install_system_deps.sh`:
+DeepGEMM-Ascend compiles DeepJIT, whose `exception.hpp` includes
+`<elfutils/libdwfl.h>`, and the manylinux image does not ship that header.
+`libdw` is `dlopen`ed at runtime, so nothing is linked into the wheels. Override
+the image with the `build_image` dispatch input or the
 `DEEP_BUILD_IMAGE` repository variable; the default is
 `quay.io/ascend/manylinux:9.3.0-beta.2-950-manylinux_2_34-py3.12`.
 

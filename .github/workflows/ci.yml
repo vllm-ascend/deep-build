@@ -45,7 +45,7 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --quiet pytest
       - name: Run L1 unit tests
-        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_package_selection.py
+        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py
 
   l2-l3-cpu-build:
     name: L2/L3 Pure-CPU Wheels & JIT Cache Build
@@ -99,6 +99,7 @@ jobs:
             "$BUILD_IMAGE" \
             bash -c '
               set -euo pipefail
+              bash scripts/install_system_deps.sh
               python3 build/install_deps.py
               bash scripts/build_all.sh
             '
