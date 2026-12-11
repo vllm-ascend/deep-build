@@ -26,12 +26,24 @@
   "cache_package": {
     "name": "deep-jit-cache-a5",
     "import_name": "deep_jit_cache_a5",
-    "base_version": "26.12.0"
+    "base_version": "26.12.0.post1"
   },
+  "w8a8_moe_profiles": [
+    {
+      "name": "glm-6144-2048",
+      "hidden": 6144,
+      "intermediate_hidden": 2048,
+      "num_experts": 256,
+      "num_topk": 8,
+      "ep_sizes": [8, 16],
+      "capacities": [16, 256, 512, 1024, 2048, 4096, 8192],
+      "shared_experts": [0, 1]
+    }
+  ],
   "packages": {
     "deep-gemm-ascend": {
       "import_name": "deep_gemm",
-      "base_version": "0.1.6",
+      "base_version": "0.1.6.post1",
       "repo": "https://github.com/deepseek-ai/DeepGEMM-Ascend.git",
       "commit": "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7",
       "submodules": ["third-party/deep-jit", "third-party/magic_enum"],
@@ -40,7 +52,8 @@
         "projection_cache.patch",
         "deepgemm_offline_target.patch",
         "deepgemm_36core_compat.patch",
-        "deepgemm_compiler_hash.patch"
+        "deepgemm_compiler_hash.patch",
+        "deepgemm_w8a8_megamoe.patch"
       ]
     },
     "deep-ep-ascend": {

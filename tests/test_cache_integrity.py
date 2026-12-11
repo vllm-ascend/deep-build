@@ -54,6 +54,10 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
         missing_fam = REQUIRED_DG_FAMILIES - families
         assert not missing_fam, f"Missing DeepGEMM families: {missing_fam}"
         assert set(dg_manifest.get("covered_ep_sizes", [])) >= {8, 16, 32, 64, 128}
+        expected_profiles = json.loads(
+            (Path(__file__).resolve().parents[1] / "manifest.json").read_text(encoding="utf-8")
+        )["w8a8_moe_profiles"]
+        assert dg_manifest.get("w8a8_moe_profiles") == expected_profiles
         for p in dg_committed:
             ko = p.parent / "kernel.o"
             assert ko.is_file() and ko.stat().st_size > 0, f"Invalid {ko}"
@@ -71,7 +75,7 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
             ko = p.parent / "kernel.o"
             assert ko.is_file() and ko.stat().st_size > 0, f"Invalid {ko}"
 
-        # 4. Optional pure-CPU cache-only scan for DeepGEMM projections & LMHead
+        # 4. Cache-only scan for projections, LMHead and both MegaMoE weight formats.
         if run_dg_scan:
             precompile = Path(__file__).resolve().parent.parent / "build" / "precompile_deepgemm.py"
             env = os.environ.copy()

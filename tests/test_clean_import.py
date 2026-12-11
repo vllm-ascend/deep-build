@@ -2,6 +2,7 @@
 """Verify clean installation of external deep-series wheels in a CPU-only container."""
 
 import argparse
+import inspect
 import os
 import sys
 import tempfile
@@ -63,6 +64,32 @@ def _check_deep_gemm_nonexistent_cache_dir(torch, deep_gemm) -> None:
                 os.environ["DG_JIT_CACHE_DIR"] = prev_cache_dir
 
 
+def _check_megamoe_w8a8_contract(deep_gemm) -> None:
+    """Reject Python-only patches and ensure a cache miss never triggers compilation."""
+    assert "cann_compatible" in inspect.signature(deep_gemm.fp8_fp4_mega_moe).parameters
+    assert "cann_compatible" in deep_gemm._C.fp8_fp4_mega_moe.__doc__
+    assert "routed_fp8" in deep_gemm._C.compile_mega_moe_offline.__doc__
+    # The preceding projection probe initialized the JIT with an empty cache.
+    deep_gemm._C.set_dry_run(True)
+    deep_gemm._C.set_mega_moe_cache_only(True)
+    try:
+        for routed_fp8, cann_compatible in ((False, False), (True, True)):
+            try:
+                deep_gemm._C.compile_mega_moe_offline(
+                    num_ranks=8, num_experts=256, num_max_tokens_per_rank=16,
+                    num_topk=8, hidden=6144, intermediate_hidden=2048,
+                    routed_fp8=routed_fp8, cann_compatible=cann_compatible,
+                )
+            except deep_gemm._C.ProjectionCacheMiss:
+                pass
+            else:
+                raise AssertionError("Expected MegaMoE cache miss on empty cache")
+    finally:
+        deep_gemm._C.set_mega_moe_cache_only(False)
+        deep_gemm._C.set_dry_run(False)
+    print("[OK] Native W8A8 contract and W4A8/W8A8 MegaMoE cache-miss handling")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -95,6 +122,7 @@ def main() -> int:
         assert hasattr(deep_gemm._C, "set_offline_device")
         print(f"[OK] deep_gemm={deep_gemm.__version__} ({deep_gemm.__file__})")
         _check_deep_gemm_nonexistent_cache_dir(torch, deep_gemm)
+        _check_megamoe_w8a8_contract(deep_gemm)
 
     if "deep-select-ascend" in selected:
         import deep_select

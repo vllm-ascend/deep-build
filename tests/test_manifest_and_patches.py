@@ -102,7 +102,7 @@ def test_manifest_cann_suffix_and_cache_version():
     assert cann_suffix(manifest) == f"cann{target['cann']}.{target['cann_build']}"
     assert cann_suffix(manifest) == "cann9.3.0.20261203200000"
     assert tilelang_tag(manifest) == "tl0115"
-    assert cache_version(manifest) == "26.12.0+cann9.3.0.20261203200000.tl0115"
+    assert cache_version(manifest) == "26.12.0.post1+cann9.3.0.20261203200000.tl0115"
 
     for name, spec in manifest["packages"].items():
         version = package_version(manifest, spec["base_version"], spec["commit"])
@@ -126,7 +126,7 @@ def test_injected_cann_baseline_overrides_manifest(monkeypatch):
     assert cann_baseline(manifest) == ("9.4.0-beta.2", "20270101000000")
     assert cann_suffix(manifest) == "cann9.4.0.beta.2.20270101000000"
     assert cann_image().endswith("9.4.0-beta.2_20270101000000-950-ubuntu22.04-py3.12")
-    assert cache_version(manifest) == "26.12.0+cann9.4.0.beta.2.20270101000000.tl0115"
+    assert cache_version(manifest) == "26.12.0.post1+cann9.4.0.beta.2.20270101000000.tl0115"
     assert (
         package_version(manifest, "0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7")
         == "0.1.6+gfd5d22d.cann9.4.0.beta.2.20270101000000"

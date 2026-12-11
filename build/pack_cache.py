@@ -70,7 +70,7 @@ def _pack_wheel(
         "Metadata-Version: 2.1\n"
         f"Name: {pkg_name}\n"
         f"Version: {version}\n"
-        "Summary: Precompiled DG_JIT, TILELANG, and EP_JIT caches for DeepSeek-V4.1-Flash on Ascend 950 (A5)\n"
+        "Summary: Precompiled DG_JIT, TILELANG, and EP_JIT caches for DeepSeek and GLM on Ascend 950 (A5)\n"
         "Requires-Python: >=3.12\n"
     ).encode("utf-8")
     wheel_meta_bytes = (
@@ -159,6 +159,7 @@ def main() -> int:
         "cache_package": {**cache_pkg, "version": version},
         "target": target_meta,
         "model_profile": repo_manifest["model_profile"],
+        "w8a8_moe_profiles": repo_manifest["w8a8_moe_profiles"],
         "bisheng_version": bisheng_ver,
         "upstream_commits": {pkg: spec["commit"] for pkg, spec in repo_manifest["packages"].items()},
         "deepinfer_commit": repo_manifest["packages"]["flash-mla-ascend"]["deepinfer_commit"],
