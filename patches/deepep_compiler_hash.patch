@@ -1,0 +1,53 @@
+diff --git a/third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp b/third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp
+index 246e362..79a66c6 100644
+--- a/third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp
++++ b/third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp
+@@ -3,6 +3,7 @@
+ #include <filesystem>
+ #include <memory>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include <deep_jit/backend/ascend/device.hpp>
+@@ -34,8 +35,30 @@ public:
+         std::filesystem::path linker_path;
+         std::string linker_version;
+ 
++        // Strip Clang/Bisheng's `InstalledDir: <path>` line so identical toolchains
++        // reached through different symlinks or install prefixes share one cache key.
++        static std::string normalize_version(const std::string& raw) {
++            std::string normalized;
++            normalized.reserve(raw.size());
++            size_t start = 0;
++            while (start < raw.size()) {
++                const size_t end = raw.find('\n', start);
++                const size_t line_end = end == std::string::npos ? raw.size() : end;
++                const std::string_view line(raw.data() + start, line_end - start);
++                if (not line.starts_with("InstalledDir:")) {
++                    normalized.append(line);
++                    if (end != std::string::npos)
++                        normalized.push_back('\n');
++                }
++                if (end == std::string::npos)
++                    break;
++                start = end + 1;
++            }
++            return normalized;
++        }
++
+         [[nodiscard]] std::string get_hash() const {
+-            return hash::FNV1a().update(version).update(linker_version).get_hex_digest();
++            return hash::FNV1a().update(normalize_version(version)).update(linker_version).get_hex_digest();
+         }
+ 
+         [[nodiscard]] json to_json() const {
+@@ -189,7 +212,7 @@ public:
+ 
+         DJ_HOST_ASSERT(not home_path.empty() and std::filesystem::is_directory(home_path),
+                        "Ascend toolkit home was not found");
+-        home_path = std::filesystem::absolute(home_path).lexically_normal();
++        home_path = std::filesystem::weakly_canonical(std::filesystem::absolute(home_path));
+ 
+         const auto bisheng = home_path / "bin/bisheng";
+         const auto ld_lld = home_path / "bin/ld.lld";

@@ -196,3 +196,30 @@ def test_replace_exact_fails_on_drift():
     assert replace_exact("a=1\nb=2", "a=1", "a=9") == "a=9\nb=2"
     with pytest.raises(RuntimeError):
         replace_exact("a=2", "a=1", "a=9")
+
+
+def test_compiler_hash_patches_strip_installed_dir_and_canonicalize():
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    for pkg, patch_name, builder in (
+        ("deep-gemm-ascend", "deepgemm_compiler_hash.patch", "build_deep_gemm.py"),
+        ("deep-ep-ascend", "deepep_compiler_hash.patch", "build_deep_ep.py"),
+    ):
+        assert patch_name in manifest["packages"][pkg]["patches"]
+        assert patch_name in (REPO_ROOT / "build" / builder).read_text(encoding="utf-8")
+        patch_text = (REPO_ROOT / "patches" / patch_name).read_text(encoding="utf-8")
+        assert 'starts_with("InstalledDir:")' in patch_text
+        assert "weakly_canonical" in patch_text
+
+
+def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transform_sf():
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "build"))
+    import precompile_deepgemm as pg
+
+    assert 1 in pg.LMHEAD_ROWS and 128 in pg.LMHEAD_ROWS and 512 in pg.LMHEAD_ROWS and 1024 in pg.LMHEAD_ROWS
+    src = (REPO_ROOT / "build" / "precompile_deepgemm.py").read_text(encoding="utf-8")
+    assert "PR24599:TransformSF" in src
+    assert "transform_sf_into_required_layout" in src
+    assert "has_image_bias" in src
+    assert "range(1, 1025, 256)" in src

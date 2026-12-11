@@ -2,10 +2,11 @@
 """Pure-CPU offline precompilation of ALL DeepGEMM Ascend kernels for DSV4.1 A5 (EP8 & EP16, Prefill & Decode).
 
 Covers 100% of shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
-  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 32..16384, WoA/WoB 16..256 single-tile + >256 multi-tile up to 1024+)
-  - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=192/256)
+  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 1..1024 + 1056..16384 step 32, TransformSF,
+               WoA/WoB 16..256 single-tile + >256 multi-tile up to 1024+)
+  - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=1..1024 + prefill buckets)
   - PR #24151: BF16 MegaMHC (+ FP8 routed & FP8 GEMM handoff, full 1..1024 + prefill buckets)
-  - PR #24148: BF16 MegaGate (full 1..4096 step 16 + 1..1024) & FP8xFP4 MegaMoE
+  - PR #24148: BF16 MegaGate (full 1..4096 step 16 + 1..1024, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
                (Target 384e/top6 + DSpark 128e/top3 standalone & shared_base, DP8/DP16,
                 max_tokens 256..8192, low_latency True/False)
   - PR #24482: C1/C2 Paged MQA & Paged Sparse MQA (page=64/128, page_stride=67584/36864/18432/compact,
@@ -46,7 +47,7 @@ WO_MAX_ROWS = 1024
 # Full dense sweep of 1..1024 + prefill buckets to guarantee 0 misses on both aligned & unaligned batches
 MHC_ROWS = tuple(range(1, 1025)) + (1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384)
 GATE_ROWS = tuple(range(1, 1025)) + tuple(range(1040, 8193, 16)) + (8193, 16384)
-LMHEAD_ROWS = (192, 256)
+LMHEAD_ROWS = tuple(range(1, 1025)) + (1536, 2048, 4096, 8192)
 MOE_RANK_MAX_TOKENS = {
     # Prefill (EP8, up to 8192) + Decode (EP8/16/32/64/128, up to 2048)
     8: (256, 512, 1024, 2048, 4096, 8192),
@@ -74,10 +75,26 @@ def _build_projection_tasks(dg):
 
     width = Q_A_WIDTH + SWA_KV_WIDTH
     scale_cols = HIDDEN_SIZE // (2 * MX_GROUP_SIZE)
-    for start in range(MX_GROUP_SIZE, PREFILL_QKV_MAX_ROWS + 1, 512):
+    # Dense decode sweep 1..1024 (covers small ACLGraph sizes like 4/8/16 -> block_m=16)
+    for start in range(1, 1025, 256):
+        end = min(start + 255, 1024)
+
+        def _qkv_decode(s=start, e=end):
+            with torch.device("meta"):
+                weight = torch.empty((width, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
+                weight_scale = torch.empty_strided((width, scale_cols), (1, width), dtype=torch.int16)
+                for rows in range(s, e + 1):
+                    src = torch.empty((rows, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
+                    scale = torch.empty_strided((rows, scale_cols), (1, rows), dtype=torch.int16)
+                    out = torch.empty((rows, width), dtype=torch.bfloat16)
+                    dg.fp8_fp4_gemm_nt((src, scale), (weight, weight_scale), out, recipe=(1, 1, MX_GROUP_SIZE))
+
+        tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv_decode))
+
+    for start in range(1024 + MX_GROUP_SIZE, PREFILL_QKV_MAX_ROWS + 1, 512):
         end = min(start + 512 - MX_GROUP_SIZE, PREFILL_QKV_MAX_ROWS)
 
-        def _qkv(s=start, e=end):
+        def _qkv_prefill(s=start, e=end):
             with torch.device("meta"):
                 weight = torch.empty((width, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
                 weight_scale = torch.empty_strided((width, scale_cols), (1, width), dtype=torch.int16)
@@ -87,7 +104,20 @@ def _build_projection_tasks(dg):
                     out = torch.empty((rows, width), dtype=torch.bfloat16)
                     dg.fp8_fp4_gemm_nt((src, scale), (weight, weight_scale), out, recipe=(1, 1, MX_GROUP_SIZE))
 
-        tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv))
+        tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv_prefill))
+
+    # TransformSF kernels invoked by fp8_fp4_gemm_nt when activation SF is TMA-padded (stride(-1) > rows) or K-major
+    def _transform_sf():
+        with torch.device("meta"):
+            # Major::MN with non-compact stride: stride_bytes <= 32 (NORMAL_FIRST_VICTIM) and > 32 (NOTALLOC_KEEP)
+            for rows, stride_col in ((4, 8), (32, 36)):
+                sf_mn = torch.empty_strided((rows, scale_cols), (1, stride_col), dtype=torch.int16)
+                dg.transform_sf_into_required_layout(sf_mn, rows, HIDDEN_SIZE, (1, 1, MX_GROUP_SIZE), is_sfa=True)
+            # Major::K contiguous int16 SF
+            sf_k = torch.empty((32, scale_cols), dtype=torch.int16)
+            dg.transform_sf_into_required_layout(sf_k, 32, HIDDEN_SIZE, (1, 1, MX_GROUP_SIZE), is_sfa=True)
+
+    tasks.append(("PR24599:TransformSF", _transform_sf))
 
     # DeepGEMM instantiates v41f_wv_o_proj_kernel<min(aligned(m, 16), 256), m <= block_m>:
     # 16 single-tile kernels (16..256, true) plus 1 multi-tile kernel (256, false) covering all m > 256 (e.g. 257..1024+).
@@ -114,15 +144,21 @@ def _build_projection_tasks(dg):
 
 
 def _build_lmhead_tasks(dg):
-    def _lmhead():
-        with torch.device("meta"):
-            weight = torch.empty((VOCAB_SIZE, HIDDEN_SIZE), dtype=torch.bfloat16)
-            for rows in LMHEAD_ROWS:
-                x = torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16)
-                out = torch.empty((rows, VOCAB_SIZE), dtype=torch.bfloat16)
-                dg.bf16_gemm_nt(x, weight, out)
+    tasks = []
+    chunk = 256
+    for i in range(0, len(LMHEAD_ROWS), chunk):
+        sub_rows = LMHEAD_ROWS[i : i + chunk]
 
-    return [("PR24480:LMHead[192,256]", _lmhead)]
+        def _lmhead(rows_list=sub_rows):
+            with torch.device("meta"):
+                weight = torch.empty((VOCAB_SIZE, HIDDEN_SIZE), dtype=torch.bfloat16)
+                for rows in rows_list:
+                    x = torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16)
+                    out = torch.empty((rows, VOCAB_SIZE), dtype=torch.bfloat16)
+                    dg.bf16_gemm_nt(x, weight, out)
+
+        tasks.append((f"PR24480:LMHead[{sub_rows[0]}..{sub_rows[-1]}]", _lmhead))
+    return tasks
 
 
 def _build_mega_mhc_tasks(dg):
@@ -171,27 +207,32 @@ def _build_mega_gate_and_moe_tasks(dg):
     tasks = []
     chunk = 64
     for tag, (experts, topk, _shared) in (("target", TARGET_MOE), ("dspark", DSPARK_MOE)):
-        for fix_route in (False, True):
+        # Cover text-only (fr=0, img=0), multimodal bias_vl (fr=0, img=1), and fixed-routing (fr=1, img=0)
+        for fix_route, has_image_bias in ((False, False), (False, True), (True, False)):
             for i in range(0, len(GATE_ROWS), chunk):
                 sub_rows = GATE_ROWS[i : i + chunk]
 
-                def _gate_batch(e=experts, k=topk, rows_list=sub_rows, fr=fix_route):
+                def _gate_batch(e=experts, k=topk, rows_list=sub_rows, fr=fix_route, img=has_image_bias):
                     with torch.device("meta"):
                         w = torch.empty((e, HIDDEN_SIZE), dtype=torch.bfloat16)
                         bias = torch.empty((e,), dtype=torch.float32)
+                        image_bias = torch.empty((e,), dtype=torch.float32) if img else None
                         for r in rows_list:
                             x = torch.empty((r, HIDDEN_SIZE), dtype=torch.bfloat16)
+                            image_mask = torch.empty((r,), dtype=torch.bool) if img else None
                             fix_mask = torch.empty((r,), dtype=torch.bool) if fr else None
                             unmapped = torch.empty((r, k), dtype=torch.int64) if fr else None
                             out_idx = torch.empty((r, k), dtype=torch.int64)
                             out_w = torch.empty((r, k), dtype=torch.float32)
                             dg.bf16_mega_gate(
                                 x, w, k, False, 0, 1.5, 0, "sqrtsoftplus",
-                                None, bias, None, None, fix_mask, None, None, unmapped, None,
+                                None, bias, image_bias, image_mask, fix_mask, None, None, unmapped, None,
                                 (out_idx, out_w),
                             )
 
-                tasks.append((f"PR24148:MegaGate[{tag},fr={int(fix_route)},{sub_rows[0]}..{sub_rows[-1]}]", _gate_batch))
+                tasks.append(
+                    (f"PR24148:MegaGate[{tag},fr={int(fix_route)},img={int(has_image_bias)},{sub_rows[0]}..{sub_rows[-1]}]", _gate_batch)
+                )
 
     # MegaMoE: Target (standalone) + DSpark (standalone AND shared_base with Target!)
     moe_specs = [

@@ -14,6 +14,7 @@ from zipfile import ZipFile
 REQUIRED_DG_FAMILIES = {
     "bf16_gemm",
     "fp8_gemm",
+    "transform_sf",
     "v41f_wv_o_proj",
     "mega_mhc",
     "mega_gate",
@@ -75,6 +76,19 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
             precompile = Path(__file__).resolve().parent.parent / "build" / "precompile_deepgemm.py"
             env = os.environ.copy()
             env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+            # Verify cache keys stay invariant when ASCEND_HOME_PATH points through a symlink
+            # (e.g. /usr/local/Ascend/cann -> /usr/local/Ascend/cann-9.3.0.P253), which changes
+            # `bisheng --version`'s `InstalledDir:` line.
+            cann_home = (
+                env.get("ASCEND_HOME_PATH")
+                or env.get("ASCEND_TOOLKIT_HOME")
+                or "/usr/local/Ascend/ascend-toolkit/latest"
+            )
+            if Path(cann_home).is_dir():
+                cann_symlink = Path(tmp) / "ascend_cann_symlink"
+                cann_symlink.symlink_to(Path(cann_home).resolve())
+                env["ASCEND_HOME_PATH"] = str(cann_symlink)
+                env["ASCEND_TOOLKIT_HOME"] = str(cann_symlink)
             core_configs = dg_manifest.get("core_configs", [[32, 64]])
             for aic, vec in core_configs:
                 subprocess.run(

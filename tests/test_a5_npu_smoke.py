@@ -66,11 +66,11 @@ def main() -> int:
     # 2. PR #24480 LMHead BF16 GEMM
     def run_lmhead():
         w = torch.randn((129280, 5120), dtype=torch.bfloat16, device=dev)
-        for r in (192, 256):
+        for r in (16, 64, 128, 192, 256, 512, 1024):
             x = torch.randn((r, 5120), dtype=torch.bfloat16, device=dev)
             out = torch.empty((r, 129280), dtype=torch.bfloat16, device=dev)
             dg.bf16_gemm_nt(x, w, out)
-    all_misses["PR24480:LMHead"] = check_step("PR #24480 LMHead bf16_gemm_nt (r=192,256 x 129280)", run_lmhead)
+    all_misses["PR24480:LMHead"] = check_step("PR #24480 LMHead bf16_gemm_nt (r=16..1024 x 129280)", run_lmhead)
 
     # 3. PR #24599 Q-A + SWA KV FP8xFP4 GEMM
     def run_qkv():
@@ -78,12 +78,12 @@ def main() -> int:
         scale_cols = 5120 // 64
         w = torch.zeros((width, 5120), dtype=torch.float8_e4m3fn, device=dev)
         ws = torch.empty_strided((width, scale_cols), (1, width), dtype=torch.int16, device=dev).zero_()
-        for r in (32, 64, 256, 1024):
+        for r in (4, 16, 32, 64, 256, 1024):
             x = torch.zeros((r, 5120), dtype=torch.float8_e4m3fn, device=dev)
             xs = torch.empty_strided((r, scale_cols), (1, r), dtype=torch.int16, device=dev).zero_()
             out = torch.empty((r, width), dtype=torch.bfloat16, device=dev)
             dg.fp8_fp4_gemm_nt((x, xs), (w, ws), out, recipe=(1, 1, 32))
-    all_misses["PR24599:QKV"] = check_step("PR #24599 QKV fp8_fp4_gemm_nt (r=32,64,256,1024)", run_qkv)
+    all_misses["PR24599:QKV"] = check_step("PR #24599 QKV fp8_fp4_gemm_nt (r=4,16,32,64,256,1024)", run_qkv)
 
     # 4. PR #24599 Fused Decode WoA/WoB
     def run_wo():
@@ -95,14 +95,14 @@ def main() -> int:
             torch.zeros((5120, 8192), dtype=torch.float8_e4m3fn, device=dev),
             torch.zeros((128, 5120), dtype=torch.int16, device=dev).T,
         )
-        for r in (16, 64, 128, 256):
+        for r in (16, 64, 128, 256, 1024):
             x = (
                 torch.zeros((r, 8, 4096), dtype=torch.float8_e4m3fn, device=dev),
                 torch.zeros((8, 64, r), dtype=torch.int16, device=dev).permute(2, 0, 1),
             )
             y = torch.empty((r, 5120), dtype=torch.bfloat16, device=dev)
             dg.experimental.v41f_wv_o_proj(x, wa, wb, y)
-    all_misses["PR24599:Wo"] = check_step("PR #24599 WoA/WoB v41f_wv_o_proj (r=16,64,128,256)", run_wo)
+    all_misses["PR24599:Wo"] = check_step("PR #24599 WoA/WoB v41f_wv_o_proj (r=16,64,128,256,1024)", run_wo)
 
     # 5. PR #24151 MegaMHC (BF16, FP8 routed, FP8 GEMM)
     def run_mhc():
@@ -137,20 +137,24 @@ def main() -> int:
                 )
     all_misses["PR24151:MegaMHC"] = check_step("PR #24151 MegaMHC (bf16/fp8_routed/fp8_gemm, r=8,64,256)", run_mhc)
 
-    # 6. PR #24148 MegaGate (Target 384e & DSpark 128e)
+    # 6. PR #24148 MegaGate (Target 384e & DSpark 128e, with and without image_bias)
     def run_gate():
         for experts, topk in ((384, 6), (128, 3)):
             w = torch.randn((experts, 5120), dtype=torch.bfloat16, device=dev)
             bias = torch.zeros((experts,), dtype=torch.float32, device=dev)
-            for r in (8, 64, 256):
-                x = torch.randn((r, 5120), dtype=torch.bfloat16, device=dev)
-                out_idx = torch.empty((r, topk), dtype=torch.int64, device=dev)
-                out_w = torch.empty((r, topk), dtype=torch.float32, device=dev)
-                dg.bf16_mega_gate(
-                    x, w, topk, False, 0, 1.5, 0, "sqrtsoftplus",
-                    None, bias, None, None, None, None, None, None, None, (out_idx, out_w),
-                )
-    all_misses["PR24148:MegaGate"] = check_step("PR #24148 MegaGate (384e/top6 & 128e/top3, r=8,64,256)", run_gate)
+            image_bias = torch.zeros((experts,), dtype=torch.float32, device=dev)
+            for has_image_bias in (False, True):
+                for r in (8, 64, 256):
+                    x = torch.randn((r, 5120), dtype=torch.bfloat16, device=dev)
+                    image_mask = torch.zeros((r,), dtype=torch.bool, device=dev) if has_image_bias else None
+                    out_idx = torch.empty((r, topk), dtype=torch.int64, device=dev)
+                    out_w = torch.empty((r, topk), dtype=torch.float32, device=dev)
+                    dg.bf16_mega_gate(
+                        x, w, topk, False, 0, 1.5, 0, "sqrtsoftplus",
+                        None, bias, image_bias if has_image_bias else None, image_mask,
+                        None, None, None, None, None, (out_idx, out_w),
+                    )
+    all_misses["PR24148:MegaGate"] = check_step("PR #24148 MegaGate (384e/top6 & 128e/top3, image_bias=0/1, r=8,64,256)", run_gate)
 
     # 7. PR #24482 C2 Paged MQA & C1 Sparse MQA
     def run_mqa():

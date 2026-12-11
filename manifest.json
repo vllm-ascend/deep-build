@@ -39,7 +39,8 @@
         "gemm_syrk_compat.h",
         "projection_cache.patch",
         "deepgemm_offline_target.patch",
-        "deepgemm_36core_compat.patch"
+        "deepgemm_36core_compat.patch",
+        "deepgemm_compiler_hash.patch"
       ]
     },
     "deep-ep-ascend": {
@@ -50,7 +51,8 @@
       "submodules": ["third-party/deep_jit"],
       "patches": [
         "torch_npu_capture_compat.h",
-        "deepep_offline_target.patch"
+        "deepep_offline_target.patch",
+        "deepep_compiler_hash.patch"
       ]
     },
     "deep-select-ascend": {
