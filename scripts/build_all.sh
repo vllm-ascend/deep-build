@@ -189,11 +189,11 @@ for pkg in ${WHEEL_PACKAGES//,/ }; do
   fi
 done
 
-if (( HAVE_ALL_WHEELS )); then
+if (( ${#BUILT_WHEELS[@]} )); then
   python3 -m pip install -q --no-deps --force-reinstall "${BUILT_WHEELS[@]}"
-  python3 "$REPO_ROOT/tests/test_clean_import.py"
+  python3 "$REPO_ROOT/tests/test_clean_import.py" --packages "$PACKAGES"
 else
-  echo "[skip] clean-import gate needs all five wheels; partial build selected"
+  echo "[skip] no wheels present for clean-import gate"
 fi
 
 if wants deep-jit-cache-a5; then

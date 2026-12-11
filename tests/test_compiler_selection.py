@@ -85,3 +85,49 @@ def test_only_format_dependent_builders_require_gcc13() -> None:
     # DeepSelect patches out std::format and may keep the older compiler.
     text = (build / "build_deep_select.py").read_text(encoding="utf-8")
     assert "require_format" not in text
+
+
+def test_static_libstdcxx_path_resolves_file(monkeypatch, tmp_path) -> None:
+    archive = tmp_path / "libstdc++.a"
+    archive.write_bytes(b"!<arch>\n")
+    monkeypatch.setattr(common.subprocess, "check_output", lambda cmd, text=True: f"{archive}\n")
+    assert common.static_libstdcxx_path("g++-13") == str(archive.resolve())
+
+
+def test_static_libstdcxx_path_fails_when_missing(monkeypatch) -> None:
+    monkeypatch.setattr(common.subprocess, "check_output", lambda cmd, text=True: "libstdc++.a\n")
+    with pytest.raises(RuntimeError, match="Could not locate static libstdc\\+\\+\\.a"):
+        common.static_libstdcxx_path("g++-13")
+
+
+def test_static_libstdcxx_builders_pass_extra_objects() -> None:
+    build = REPO_ROOT / "build"
+    for name in ("build_deep_gemm.py", "build_deep_ep.py", "build_deep_select.py"):
+        text = (build / name).read_text(encoding="utf-8")
+        assert "static_libstdcxx_path(" in text, name
+        assert "extra_objects=[" in text, name
+
+
+def test_abi_gate_flags_leaked_std_symbols(monkeypatch, tmp_path) -> None:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+    import test_wheel_abi  # noqa: E402
+
+    fake_dyn_syms = (
+        "Symbol table '.dynsym' contains 5 entries:\n"
+        "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
+        "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND\n"
+        "     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _ZNSt10filesystem6statusERKNS_7__cxx114pathERSt10error_code\n"
+        "     2: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _ZSt21ios_base_library_initv\n"
+        "     3: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _ZN3c106detail14torchCheckFailEPKcS2_jRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE\n"
+        "     4: 0000000000010000    32 FUNC    GLOBAL DEFAULT   12 _ZNSt10filesystem6statusERKNS_7__cxx114pathERSt10error_code\n"
+    )
+    monkeypatch.setattr(
+        test_wheel_abi.subprocess,
+        "check_output",
+        lambda cmd, text=True, stderr=None: fake_dyn_syms,
+    )
+    leaked = test_wheel_abi.find_leaked_std_symbols(tmp_path / "fake.so")
+    assert leaked == [
+        "_ZNSt10filesystem6statusERKNS_7__cxx114pathERSt10error_code",
+        "_ZSt21ios_base_library_initv",
+    ]

@@ -240,6 +240,29 @@ def base_abi_env(cann: Path, *, require_format: bool = False) -> dict[str, str]:
     return env
 
 
+def static_libstdcxx_path(cxx: str) -> str:
+    """Resolve the compiler's static ``libstdc++.a`` archive path.
+
+    PyTorch's ``libtorch_cpu.so`` and ``libc10.so`` export unversioned ``std::``
+    symbols (such as ``std::filesystem::status`` and
+    ``std::ios_base_library_init``). Because setuptools places ``-ltorch_cpu``
+    ahead of the compiler's implicit trailing ``-static-libstdc++``, GNU ld
+    would bind ``std::filesystem::*`` dynamically to ``libtorch_cpu.so`` (which
+    uses system ``libstdc++.so.6``'s ``generic_category`` singleton) while
+    pulling ``std::_V2::generic_category()`` privately from ``libstdc++.a``,
+    breaking ``error_code == std::errc::*`` comparisons at runtime.
+
+    Passing this archive via ``extra_objects`` places it before ``-ltorch_cpu``
+    so every ``libstdc++`` symbol is resolved from one private static copy
+    hidden by ``-Wl,--exclude-libs,libstdc++.a``.
+    """
+    out = subprocess.check_output([cxx, "-print-file-name=libstdc++.a"], text=True).strip()
+    path = Path(out)
+    if not path.is_file():
+        raise RuntimeError(f"Could not locate static libstdc++.a for {cxx!r} (got {out!r})")
+    return str(path.resolve())
+
+
 def replace_exact(text: str, old: str, new: str, *, context: str = "") -> str:
     """Replace `old` with `new`, requiring exactly one occurrence so anchor drift fails fast."""
     count = text.count(old)

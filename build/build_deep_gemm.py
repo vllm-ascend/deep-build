@@ -17,6 +17,7 @@ from common import (
     repair_wheel,
     replace_exact,
     run,
+    static_libstdcxx_path,
 )
 
 
@@ -27,6 +28,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
 
     cann = cann_home()
     env = base_abi_env(cann, require_format=True)
+    libstdcxx_a = static_libstdcxx_path(env["CXX"])
     for key in [k for k in env if k.startswith("DG_JIT_")]:
         del env[key]
     env.pop("DG_SKIP_BUILD", None)
@@ -60,7 +62,8 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         stext = replace_exact(
             stext,
             "extra_link_args=['-Wl,-Bsymbolic-functions']",
-            "extra_link_args=['-Wl,-Bsymbolic-functions', '-static-libstdc++', '-static-libgcc', "
+            f"extra_objects=[{libstdcxx_a!r}],\n"
+            "                         extra_link_args=['-Wl,-Bsymbolic-functions', '-static-libstdc++', '-static-libgcc', "
             "'-Wl,--exclude-libs,libstdc++.a', '-Wl,--exclude-libs,libgcc.a']",
             context="deep_gemm extra_link_args",
         )

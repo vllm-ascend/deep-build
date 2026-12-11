@@ -57,6 +57,11 @@ ALLOWED_NEEDED_PATTERNS = (
 )
 
 FORBIDDEN_NEEDED = ("liboptiling.so",)
+# Undefined dynamic symbols matching libstdc++ (std::* functions, methods,
+# RTTI, vtables). Private-static-libstdc++ wheels must resolve these from their
+# own libstdc++.a; leaking them to libtorch_cpu.so / libc10.so splits
+# error_category singletons across libraries and breaks std::errc comparisons.
+LEAKED_STD_SYMBOL_RE = re.compile(r"^(?:_Z(?:N?K?St|T[ISV]St)|__cxa_throw_bad_array_new_length$)")
 FORBIDDEN_VENDORED_PREFIXES = (
     "libtorch",
     "libc10",
@@ -75,6 +80,24 @@ FORBIDDEN_VENDORED_PREFIXES = (
 
 def parse_version(ver: str) -> tuple[int, ...]:
     return tuple(int(x) for x in ver.split("."))
+
+
+def find_leaked_std_symbols(so_path: Path) -> list[str]:
+    """Return undefined dynamic symbols belonging to libstdc++."""
+    out = subprocess.check_output(
+        ["readelf", "--dyn-syms", "-W", str(so_path)],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    leaked: list[str] = []
+    for line in out.splitlines():
+        parts = line.split()
+        # readelf --dyn-syms -W columns: Num: Value Size Type Bind Vis Ndx Name
+        if len(parts) >= 8 and parts[6] == "UND":
+            sym = parts[7].split("@", 1)[0]
+            if LEAKED_STD_SYMBOL_RE.match(sym):
+                leaked.append(sym)
+    return leaked
 
 
 def inspect_elf(so_path: Path, rel_name: str, *, max_glibc: tuple[int, ...], allow_libstdcxx: bool) -> list[str]:
@@ -119,6 +142,16 @@ def inspect_elf(so_path: Path, rel_name: str, *, max_glibc: tuple[int, ...], all
         elif glibcxx_vers[-1] > MAX_GLIBCXX:
             errors.append(
                 f"{rel_name}: GLIBCXX_{'.'.join(map(str, glibcxx_vers[-1]))} exceeds {'.'.join(map(str, MAX_GLIBCXX))}"
+            )
+    if not allow_libstdcxx:
+        leaked_std = find_leaked_std_symbols(so_path)
+        if leaked_std:
+            sample = ", ".join(leaked_std[:6])
+            more = f" (+{len(leaked_std) - 6} more)" if len(leaked_std) > 6 else ""
+            errors.append(
+                f"{rel_name}: leaks {len(leaked_std)} undefined dynamic libstdc++ symbol(s) "
+                f"despite static libstdc++ policy (risk of split error_category with libtorch): "
+                f"{sample}{more}"
             )
     return errors
 

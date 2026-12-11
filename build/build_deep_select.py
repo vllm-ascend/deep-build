@@ -17,6 +17,7 @@ from common import (
     repair_wheel,
     replace_exact,
     run,
+    static_libstdcxx_path,
 )
 
 
@@ -27,6 +28,8 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
 
     cann = cann_home()
     env = base_abi_env(cann)
+    bisheng = shutil.which("bisheng") or str(cann / "bin" / "bisheng")
+    libstdcxx_a = static_libstdcxx_path(bisheng)
     env["DEEP_SELECT_BUILD_TARGET_PLATFORM"] = "ASCEND"
     env["ASCEND_NPU_ARCH"] = manifest["target"]["npu_arch"]
     env["ASCEND_HOME_PATH"] = str(cann)
@@ -96,8 +99,11 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         )
         stext = replace_exact(
             stext,
-            '"-Wl,-Bsymbolic-functions",',
-            '"-Wl,-Bsymbolic-functions",\n'
+            '            extra_link_args=[\n'
+            '                "-Wl,-Bsymbolic-functions",',
+            f'            extra_objects=[{libstdcxx_a!r}],\n'
+            '            extra_link_args=[\n'
+            '                "-Wl,-Bsymbolic-functions",\n'
             '                "-static-libstdc++",\n'
             '                "-static-libgcc",\n'
             '                "-Wl,--exclude-libs,libstdc++.a",\n'

@@ -69,7 +69,7 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --quiet pytest
       - name: Run L1 unit tests
-        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py
+        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py tests/test_compiler_selection.py
 
   l2-l3-cpu-build:
     name: L2/L3 Pure-CPU Wheels & JIT Cache Build

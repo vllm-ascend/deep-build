@@ -17,6 +17,7 @@ from common import (
     repair_wheel,
     replace_exact,
     run,
+    static_libstdcxx_path,
 )
 
 
@@ -30,6 +31,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
 
     cann = cann_home()
     env = base_abi_env(cann, require_format=True)
+    libstdcxx_a = static_libstdcxx_path(env["CXX"])
     for key in [k for k in env if k.startswith("EP_JIT_")]:
         del env[key]
 
@@ -79,6 +81,12 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
             "'-O3', '-g1', '-fPIC', '-std=c++20',",
             f"'-O3', '-g1', '-fPIC', '-std=c++20', {cxx11_flag}",
             context="deep_ep cxx_flags",
+        )
+        stext = replace_exact(
+            stext,
+            "extra_link_args=extra_link_args,",
+            f"extra_objects=[{libstdcxx_a!r}],\n        extra_link_args=extra_link_args,",
+            context="deep_ep extra_objects",
         )
         setup_py.write_text(stext, encoding="utf-8")
 
