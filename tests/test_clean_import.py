@@ -70,6 +70,10 @@ def _check_megamoe_w8a8_contract(deep_gemm) -> None:
     assert "cann_compatible" in deep_gemm._C.fp8_fp4_mega_moe.__doc__
     assert "routed_fp8" in deep_gemm._C.compile_mega_moe_offline.__doc__
     # The preceding projection probe initialized the JIT with an empty cache.
+    deep_gemm._C.set_offline_device(
+        soc_name="Ascend950DT_9582", npu_arch=3510,
+        num_aicore_cores=32, num_vec_cores=64,
+    )
     deep_gemm._C.set_dry_run(True)
     deep_gemm._C.set_mega_moe_cache_only(True)
     try:
@@ -87,6 +91,7 @@ def _check_megamoe_w8a8_contract(deep_gemm) -> None:
     finally:
         deep_gemm._C.set_mega_moe_cache_only(False)
         deep_gemm._C.set_dry_run(False)
+        deep_gemm._C.clear_offline_device()
     print("[OK] Native W8A8 contract and W4A8/W8A8 MegaMoE cache-miss handling")
 
 
