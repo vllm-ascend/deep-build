@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Pure-CPU offline precompilation of ALL DeepGEMM Ascend kernels for DSV4.1 A5 (EP8 & EP16, Prefill & Decode).
+"""Pure-CPU offline precompilation of DeepGEMM Ascend kernels for DSV4.1 A5 (EP8/16/32/64/128, Prefill & Decode).
 
-Covers 100% of shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
-  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 1..1024 + 1056..16384 step 32, TransformSF,
+Covers shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
+  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 1..1024 + 1040..16384 step 16, TransformSF,
                WoA/WoB 16..256 single-tile + >256 multi-tile up to 1024+)
-  - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=1..1024 + prefill buckets)
+  - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=1..1024 + 1040..16384 step 16)
   - PR #24151: BF16 MegaMHC (+ FP8 routed & FP8 GEMM handoff, full 1..1024 + prefill buckets)
-  - PR #24148: BF16 MegaGate (full 1..4096 step 16 + 1..1024, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
-               (Target 384e/top6 + DSpark 128e/top3 standalone & shared_base, DP8/DP16,
-                max_tokens 256..8192, low_latency True/False)
+  - PR #24148: BF16 MegaGate (1..1024 + 1040..16384 step 16, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
+               (Target 384e/top6 + DSpark 128e/top3 standalone & shared_base, EP8/16/32/64/128,
+                max_tokens 256..16384, low_latency True/False)
   - PR #24482: C1/C2 Paged MQA & Paged Sparse MQA (page=64/128, page_stride=67584/36864/18432/compact,
                blk=8/16, tokens=1/4/8/16/32/64, FP4/FP8, FIRST/REUSE)
 """
@@ -44,13 +44,16 @@ WO_TILE_ROWS = 16
 WO_SINGLE_TILE_MAX_ROWS = 256
 WO_MAX_ROWS = 1024
 
-# Full dense sweep of 1..1024 + prefill buckets to guarantee 0 misses on both aligned & unaligned batches
+PREFILL_ROW_STEP = 16
+PREFILL_ROWS = tuple(range(1024 + PREFILL_ROW_STEP, PREFILL_QKV_MAX_ROWS + 1, PREFILL_ROW_STEP))
+
+# Full dense sweep of 1..1024 + prefill step-16 sweep (matches full 1..16384 heuristic template set)
 MHC_ROWS = tuple(range(1, 1025)) + (1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384)
-GATE_ROWS = tuple(range(1, 1025)) + tuple(range(1040, 8193, 16)) + (8193, 16384)
-LMHEAD_ROWS = tuple(range(1, 1025)) + (1536, 2048, 4096, 8192)
+GATE_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
+LMHEAD_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
 MOE_RANK_MAX_TOKENS = {
-    # Prefill (EP8, up to 8192) + Decode (EP8/16/32/64/128, up to 2048)
-    8: (256, 512, 1024, 2048, 4096, 8192),
+    # Prefill (EP8, up to 16384 incl. 5120 PD profile) + Decode (EP8/16/32/64/128, up to 2048)
+    8: (256, 512, 1024, 2048, 4096, 5120, 8192, 16384),
     16: (256, 512, 1024, 2048),
     32: (256, 512, 1024, 2048),
     64: (256, 512, 1024, 2048),
@@ -91,14 +94,14 @@ def _build_projection_tasks(dg):
 
         tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv_decode))
 
-    for start in range(1024 + MX_GROUP_SIZE, PREFILL_QKV_MAX_ROWS + 1, 512):
-        end = min(start + 512 - MX_GROUP_SIZE, PREFILL_QKV_MAX_ROWS)
+    for start in range(1024 + PREFILL_ROW_STEP, PREFILL_QKV_MAX_ROWS + 1, 512):
+        end = min(start + 512 - PREFILL_ROW_STEP, PREFILL_QKV_MAX_ROWS)
 
         def _qkv_prefill(s=start, e=end):
             with torch.device("meta"):
                 weight = torch.empty((width, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
                 weight_scale = torch.empty_strided((width, scale_cols), (1, width), dtype=torch.int16)
-                for rows in range(s, e + 1, MX_GROUP_SIZE):
+                for rows in range(s, e + 1, PREFILL_ROW_STEP):
                     src = torch.empty((rows, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
                     scale = torch.empty_strided((rows, scale_cols), (1, rows), dtype=torch.int16)
                     out = torch.empty((rows, width), dtype=torch.bfloat16)
@@ -243,7 +246,7 @@ def _build_mega_gate_and_moe_tasks(dg):
     for tag, (experts, topk, shared), (base_e, base_k) in moe_specs:
         for ranks, max_toks_list in MOE_RANK_MAX_TOKENS.items():
             for max_toks in max_toks_list:
-                # low_latency=True only valid when max_tokens <= 4096
+                # low_latency=True is only selected for capacity <= 4096 in vLLM/DeepGEMM
                 ll_modes = (True, False) if max_toks <= 4096 else (False,)
                 for ll in ll_modes:
                     def _moe(rnk=ranks, e=experts, mt=max_toks, k=topk, sh=shared, low_lat=ll, be=base_e, bk=base_k):
@@ -370,7 +373,7 @@ def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_
         *_build_mega_gate_and_moe_tasks(dg),
         *_build_mqa_tasks(dg),
     ]
-    print(f"Precompiling {len(tasks)} shape groups across all 6 PRs (EP8 & EP16, Prefill & Decode) with {workers} workers...", flush=True)
+    print(f"Precompiling {len(tasks)} shape groups across all 6 PRs (EP8/16/32/64/128, Prefill & Decode) with {workers} workers...", flush=True)
     failures: list[str] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {pool.submit(fn): name for name, fn in tasks}

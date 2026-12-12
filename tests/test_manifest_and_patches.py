@@ -218,8 +218,13 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
     import precompile_deepgemm as pg
 
     assert 1 in pg.LMHEAD_ROWS and 128 in pg.LMHEAD_ROWS and 512 in pg.LMHEAD_ROWS and 1024 in pg.LMHEAD_ROWS
+    assert 5120 in pg.LMHEAD_ROWS and 16384 in pg.LMHEAD_ROWS
+    assert 5120 in pg.GATE_ROWS and 12672 in pg.GATE_ROWS and 16384 in pg.GATE_ROWS
+    assert pg.PREFILL_ROW_STEP == 16
+    assert 5120 in pg.MOE_RANK_MAX_TOKENS[8] and 16384 in pg.MOE_RANK_MAX_TOKENS[8]
     src = (REPO_ROOT / "build" / "precompile_deepgemm.py").read_text(encoding="utf-8")
     assert "PR24599:TransformSF" in src
     assert "transform_sf_into_required_layout" in src
     assert "has_image_bias" in src
     assert "range(1, 1025, 256)" in src
+    assert "range(s, e + 1, PREFILL_ROW_STEP)" in src
