@@ -388,3 +388,16 @@ def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
     )
     with pytest.raises(AssertionError, match="Missing non-paged mqa_logits signatures"):
         tci.verify_bundle(missing_fp8_36, run_dg_scan=False)
+
+
+def test_deepgemm_megamoe_perf_patch_declared_and_clean():
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    patch_name = "deepgemm_megamoe_perf.patch"
+    patches = manifest["packages"]["deep-gemm-ascend"]["patches"]
+    assert patch_name in patches
+    assert patches.index(patch_name) > patches.index("deepgemm_compiler_hash.patch")
+    assert patch_name in (REPO_ROOT / "build" / "build_deep_gemm.py").read_text(encoding="utf-8")
+    patch_text = (REPO_ROOT / "patches" / patch_name).read_text(encoding="utf-8")
+    assert "should_use_dual_aiv" in patch_text
+    assert "should_use_direct_l2" in patch_text
+    assert "kNumFastSrcSlotsPerExpert" in patch_text
