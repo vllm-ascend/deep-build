@@ -224,6 +224,39 @@ def test_deepep_source_patch_order(monkeypatch):
     patches = manifest["packages"]["deep-ep-ascend"]["patches"]
     assert SOURCE_PATCHES == tuple(name for name in patches if name.endswith(".patch"))
     assert SOURCE_PATCHES.index("deepep_cpu_offload.patch") < SOURCE_PATCHES.index("deepep_direct_clos_eid.patch")
+    assert SOURCE_PATCHES.index("deepep_direct_clos_eid.patch") < SOURCE_PATCHES.index("deepep_engram_l0_mesh.patch")
+
+
+def test_deepep_precompile_barriers_for_clos_and_mesh(monkeypatch, tmp_path):
+    import os
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
+    import precompile_deepep as pe
+
+    backend = Mock()
+    monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(_C=backend))
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(pe, "ENGRAM_DP_MAX_TOKENS", {8: (256,), 16: (256,)})
+    monkeypatch.setattr(pe, "SCALEUP_RANKS", (8,))
+    args = SimpleNamespace(cache_dir=tmp_path, workers=1, soc_name="Ascend950DT_9582",
+                           npu_arch=3510, num_aicore=32, num_vec=64)
+    assert pe._run_worker(args) == 0
+
+    calls = [call.kwargs for call in backend.compile_barrier_offline.call_args_list]
+    assert len(calls) == 8
+    assert {(c["num_ranks"], c["num_scaleup_jetties"], c["num_scaleout_jetties"], c["sequential"])
+            for c in calls} == {
+        (ranks, up, out, seq)
+        for ranks, out in ((8, 0), (16, 64))
+        for up in (64, 0)
+        for seq in (True, False)
+    }
+    assert all(call.kwargs["num_scaleup_ranks"] == 8 for call in backend.compile_engram_fetch_offline.call_args_list)
+    assert sum(call.kwargs["host_storage"] for call in backend.compile_engram_fetch_offline.call_args_list) == 2
+
 
 
 def test_compiler_hash_patches_strip_installed_dir_and_canonicalize():
