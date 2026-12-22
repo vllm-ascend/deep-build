@@ -17,6 +17,21 @@ EXPECTED_PACKAGES = {
 }
 
 
+def test_deep_gemm_patch_order(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
+    from build_deep_gemm import SOURCE_PATCHES
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    entries = manifest["packages"]["deep-gemm-ascend"]["patches"]
+    patches = [name for name in entries if name.endswith(".patch")]
+    assert patches[-1] == "deepgemm_moonep_megamoe.patch"
+    assert len(patches) == len(set(patches))
+    for name in patches:
+        path = REPO_ROOT / "patches" / name
+        assert path.is_file() and path.stat().st_size > 0, name
+    assert list(SOURCE_PATCHES) == patches
+
+
 def test_manifest_schema_and_commits():
     manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["release_tag"].startswith("public-release-")

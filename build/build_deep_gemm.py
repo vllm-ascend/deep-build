@@ -29,6 +29,7 @@ SOURCE_PATCHES = (
     "deepgemm_compiler_hash.patch",
     "deepgemm_mqa_l2_cache_hint.patch",
     "deepgemm_w8a8_megamoe.patch",
+    "deepgemm_moonep_megamoe.patch",
 )
 
 
