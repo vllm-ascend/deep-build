@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from itertools import product
 from pathlib import Path
 from time import perf_counter
 
@@ -58,11 +59,13 @@ def _run_worker(args: argparse.Namespace) -> int:
                 continue
             # Barrier kernels invoked during EngramBuffer.set_config()
             scaleout_jetties = 0 if scaleup == dp_size else args.num_vec
-            for seq in (True, False):
+            # Mesh uses UB_MEM without scale-up Jetties. The Jetty count is
+            # part of the barrier kernel's template arguments and cache key.
+            for scaleup_jetties, seq in product((args.num_vec, 0), (True, False)):
                 deep_ep._C.compile_barrier_offline(
                     num_ranks=dp_size,
                     num_scaleup_ranks=scaleup,
-                    num_scaleup_jetties=args.num_vec,
+                    num_scaleup_jetties=scaleup_jetties,
                     num_scaleout_jetties=scaleout_jetties,
                     sequential=seq,
                     num_timeout_cycles=100000000000,
@@ -163,7 +166,7 @@ def main() -> int:
         if scaleup <= dp_size
     )
     expected_barrier = sum(
-        2
+        4
         for dp_size in ENGRAM_DP_MAX_TOKENS
         for scaleup in SCALEUP_RANKS
         if scaleup <= dp_size

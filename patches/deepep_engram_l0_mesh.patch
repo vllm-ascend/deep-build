@@ -1,0 +1,377 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f11d6b4..6e66808 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -47,7 +47,7 @@ link_directories(
+ )
+
+ pybind11_add_module(_C csrc/python_api.cpp csrc/comm/topology.cpp)
+-target_link_libraries(_C PRIVATE ${TORCH_LIBRARIES} torch_python ascendcl hcomm torch_npu topoaddrinfo)
++target_link_libraries(_C PRIVATE ${TORCH_LIBRARIES} torch_python ascendcl hccl hcomm torch_npu topoaddrinfo)
+ target_link_options(_C PRIVATE "-Wl,-Bsymbolic-functions")
+
+ # For CLion indexing only (not compiled in production)
+diff --git a/csrc/buffers/engram.hpp b/csrc/buffers/engram.hpp
+index f71e3ab..2a4d575 100644
+--- a/csrc/buffers/engram.hpp
++++ b/csrc/buffers/engram.hpp
+@@ -40,7 +40,8 @@ public:
+         EP_HOST_ASSERT(num_rdma_storage_bytes > 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
+         context = std::make_shared<comm::Context>(
+             group, rank_idx, num_ranks, sizeof(layout::EngramWorkspace), num_gpu_bytes,
+-            host_table ? 0 : num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs);
++            host_table ? 0 : num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs,
++            nullptr, /*allow_mesh_ubmem=*/true);
+         if (host_table) {
+             EP_HOST_ASSERT(context->hcomm_context->num_scaleup_ranks == num_ranks);
+             EP_HOST_ASSERT(host_table->is_cpu() and host_table->is_contiguous());
+diff --git a/csrc/comm/topology.cpp b/csrc/comm/topology.cpp
+index 8f70430..de15720 100644
+--- a/csrc/comm/topology.cpp
++++ b/csrc/comm/topology.cpp
+@@ -29,6 +29,7 @@ namespace py = pybind11;
+ struct LocalTopology {
+     std::string instance, plane, eid;
+     int physical_device_id = -1;
++    bool is_mesh = false;
+ };
+
+ struct TopologyReport {
+@@ -37,6 +38,7 @@ struct TopologyReport {
+     char plane[1024];
+     // Truncated to 255 bytes.
+     char error[256];
++    bool is_mesh;
+ };
+
+ using WeakGroup = c10::weak_intrusive_ptr<c10d::ProcessGroup>;
+@@ -87,10 +89,14 @@ LocalTopology read_local_topology() {
+     }
+     TORCH_CHECK(static_cast<bool>(local_rank_info), "cannot identify physical device ", physical_device_id);
+
++    py::object layer0;
+     for (const auto layer_info: local_rank_info["level_list"]) {
++        const int layer = py::int_(layer_info["net_layer"]).cast<int>();
++        if (layer == 0)
++            layer0 = py::reinterpret_borrow<py::object>(layer_info);
+         // Keep DeepEP's first-address selection on multi-plane fabrics.
+         // infer_scaleup_ranks checks that the selected planes agree within each domain.
+-        if (py::int_(layer_info["net_layer"]).cast<int>() != 1)
++        if (layer != 1)
+             continue;
+         TORCH_CHECK(layer_info["net_type"].cast<std::string>() == "CLOS",
+                     "automatic scale-up discovery requires a CLOS layer 1");
+@@ -108,10 +114,26 @@ LocalTopology read_local_topology() {
+                     "scale-up layer has no valid EID endpoint");
+         return local_topology;
+     }
+-    TORCH_CHECK(false, "the device reports no scale-up network layer 1");
++    // Only reach layer 0 when layer 1 is absent. A malformed CLOS report must
++    // still fail above. HCCL resolves the actual endpoints separately per peer.
++    TORCH_CHECK(static_cast<bool>(layer0), "the device reports no scale-up network layer 1");
++    const auto instance = layer0["net_instance_id"].cast<std::string>();
++    TORCH_CHECK(not instance.empty() and instance.size() < sizeof(TopologyReport{}.instance),
++                "invalid layer 0 instance ID");
++    for (const auto address: layer0["rank_addr_list"]) {
++        if (address["addr_type"].cast<std::string>() != "EID")
++            continue;
++        const auto eid = address["addr"].cast<std::string>();
++        if (eid.size() == 32 and eid.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos and
++            eid.find_first_not_of('0') != std::string::npos)
++            return LocalTopology{instance, "", "", physical_device_id, true};
++    }
++    TORCH_CHECK(false, "layer 0 has no valid EID for mesh discovery");
+ }
+
+ int infer_scaleup_ranks(const std::vector<TopologyReport>& peers) {
++    for (const auto& peer: peers)
++        TORCH_CHECK(peer.is_mesh == peers.front().is_mesh, "cannot mix layer 0 mesh and layer 1 CLOS ranks");
+     std::map<std::string, int> counts;
+     for (const auto& peer: peers)
+         ++ counts[peer.instance];
+@@ -141,6 +163,7 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
+     TopologyReport report{};
+     try {
+         local = read_local_topology();
++        report.is_mesh = local.is_mesh;
+         std::memcpy(report.instance, local.instance.c_str(), local.instance.size() + 1);
+         std::memcpy(report.plane, local.plane.c_str(), local.plane.size() + 1);
+     } catch (const std::exception& error) {
+@@ -153,7 +176,7 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
+             errors += "rank " + std::to_string(rank) + ": " + peers[rank].error + "; ";
+     TORCH_CHECK(errors.empty(), "scale-up topology discovery failed: ", errors);
+     const auto num_scaleup_ranks = infer_scaleup_ranks(peers);
+-    return cache_topology(group, {num_scaleup_ranks, local.eid, local.physical_device_id});
++    return cache_topology(group, {num_scaleup_ranks, local.eid, local.physical_device_id, local.is_mesh});
+ }
+
+ std::tuple<int, int> get_physical_domain_size(const ProcessGroup& group) {
+diff --git a/csrc/comm/topology.hpp b/csrc/comm/topology.hpp
+index 2e2ce17..1881a5a 100644
+--- a/csrc/comm/topology.hpp
++++ b/csrc/comm/topology.hpp
+@@ -11,6 +11,7 @@ struct Topology {
+     int num_scaleup_ranks;
+     std::string scaleup_eid;
+     int physical_device_id = -1;
++    bool use_mesh_scaleup = false;
+ };
+
+ // Collective on the first call for `group` and cached locally for subsequent calls.
+diff --git a/csrc/kernels/comm/api.hpp b/csrc/kernels/comm/api.hpp
+index 60dcbe2..bc96dc7 100644
+--- a/csrc/kernels/comm/api.hpp
++++ b/csrc/kernels/comm/api.hpp
+@@ -19,6 +19,7 @@ namespace deep_ep::comm {
+
+ class Context {
+     std::shared_ptr<symmetric::SymmetricMemory> symmetric_memory;
++    const bool allow_mesh_ubmem;
+     bool finalized = false;
+     std::tuple<int, int> physical_domain_size;
+
+@@ -44,7 +45,9 @@ public:
+             const int64_t& num_workspace_bytes, const int64_t& num_gpu_buffer_bytes,
+             const int64_t& num_rdma_storage_bytes, const bool& use_huge1g_page,
+             const int& num_cpu_timeout_secs, const int& num_gpu_timeout_secs,
+-            const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr):
++            const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr,
++            const bool allow_mesh_ubmem = false):
++        allow_mesh_ubmem(allow_mesh_ubmem),
+         group(group),
+         rank_idx(rank_idx), num_ranks(num_ranks),
+         num_cpu_timeout_secs(num_cpu_timeout_secs),
+@@ -62,7 +65,7 @@ public:
+         const int num_scaleout_jetties = runtime->get_num_vec_cores();
+         hcomm_context = std::make_shared<HCommContext>(
+             group, rank_idx, num_ranks, num_bytes, num_scaleup_jetties, num_scaleout_jetties,
+-            num_cpu_timeout_secs, use_huge1g_page, shared_memory);
++            num_cpu_timeout_secs, use_huge1g_page, shared_memory, allow_mesh_ubmem);
+         physical_domain_size = std::make_tuple(hcomm_context->num_scaleout_ranks, hcomm_context->num_scaleup_ranks);
+         symmetric_memory = hcomm_context->memory;
+         workspace = symmetric_memory->ptr;
+@@ -174,10 +177,11 @@ public:
+         EP_HOST_ASSERT(symmetric_memory.use_count() == 2 and "Resizing shared symmetric memory is not supported");
+         const auto num_bytes = num_workspace_bytes + math::align(num_gpu_buffer_bytes + num_rdma_storage_bytes,
+                                                                  kNumAllocationAlignmentBytes);
++        const int num_scaleup_jetties = runtime->get_num_vec_cores();
+         auto new_hcomm_context = std::make_shared<HCommContext>(
+-            group, rank_idx, num_ranks, num_bytes, runtime->get_num_vec_cores(), runtime->get_num_vec_cores(),
++            group, rank_idx, num_ranks, num_bytes, num_scaleup_jetties, runtime->get_num_vec_cores(),
+             num_cpu_timeout_secs, use_huge1g_page,
+-            nullptr);
++            nullptr, allow_mesh_ubmem);
+
+         // Copy old buffer contents to new buffer
+         auto new_symmetric_memory = new_hcomm_context->memory;
+diff --git a/csrc/kernels/comm/hcomm.hpp b/csrc/kernels/comm/hcomm.hpp
+index a814c90..7a91898 100644
+--- a/csrc/kernels/comm/hcomm.hpp
++++ b/csrc/kernels/comm/hcomm.hpp
+@@ -14,6 +14,11 @@
+ #include <optional>
+
+ #include <acl/acl.h>
++#include <cstdio>
++#include <hccl/hccl.h>
++#include <hccl/hccl_comm.h>
++#include <hccl/hccl_res.h>
++#include <hccl/hccl_rank_graph.h>
+ #include <hcomm/hcomm_res.h>
+ #include <torch_npu/csrc/core/npu/NPUStream.h>
+
+@@ -94,7 +99,8 @@ struct HCommContext {
+                 const int& num_ranks, const int64_t& num_bytes,
+                 const int& num_scaleup_jetties, const int& num_scaleout_jetties,
+                 const int& num_cpu_timeout_secs, const bool& use_huge1g_page,
+-                const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr):
++                const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr,
++                bool allow_mesh_ubmem = false):
+         num_bytes(num_bytes),
+         num_ranks(num_ranks), rank_idx(rank_idx) {
+         EP_HOST_ASSERT(num_bytes > 0);
+@@ -113,7 +119,11 @@ struct HCommContext {
+         EP_HOST_ASSERT(num_scaleup_ranks == 1 or num_scaleup_jetties > 0);
+         EP_HOST_ASSERT(num_scaleout_ranks == 1 or num_scaleout_jetties > 0);
+
+-        this->num_scaleup_jetties = num_scaleup_ranks > 1 ? num_scaleup_jetties : 0;
++        if (topology.use_mesh_scaleup) {
++            TORCH_CHECK(allow_mesh_ubmem, "layer 0 mesh only supports Engram UB_MEM, not scale-up Jetty buffers");
++            TORCH_CHECK(num_scaleup_ranks > 1, "layer 0 mesh requires a local scale-up peer");
++        }
++        this->num_scaleup_jetties = num_scaleup_ranks > 1 and not topology.use_mesh_scaleup ? num_scaleup_jetties : 0;
+         // TODO(Huawei): HCOMM supports UB_RTP loopback.
+         this->num_scaleout_jetties = num_scaleout_ranks > 1 ? num_scaleout_jetties : 0;
+
+@@ -128,21 +138,23 @@ struct HCommContext {
+
+         layout::DeviceContext host_device_context{};
+
+-        if (num_ranks > 1) {
++        if (topology.use_mesh_scaleup)
++            acquire_mesh_ubmem(group, num_cpu_timeout_secs);
++        const bool use_hcomm_scaleup = num_scaleup_ranks > 1 and not topology.use_mesh_scaleup;
++        if (use_hcomm_scaleup or num_scaleout_ranks > 1) {
+             PeerEndpoints local{};
+             if (num_scaleout_ranks > 1)
+                 local.scaleout = create_scaleout_endpoints();
+-            if (num_scaleup_ranks > 1)
++            if (use_hcomm_scaleup)
+                 create_scaleup_endpoints(topology, local);
+             const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
+-            if (num_scaleup_ranks > 1) {
++            if (use_hcomm_scaleup) {
+                 acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
+                 acquire_scaleup_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+             }
+             if (num_scaleout_ranks > 1)
+                 acquire_scaleout_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+         }
+-
+         ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&device_context), sizeof(layout::DeviceContext),
+                               ACL_MEM_MALLOC_HUGE_FIRST));
+         ACL_CHECK(aclrtMemcpy(device_context, sizeof(layout::DeviceContext), &host_device_context,
+@@ -177,6 +189,8 @@ struct HCommContext {
+     }
+
+ private:
++    HcclComm hccl_comm = nullptr;
++    HcclMemHandle hccl_scaleup_mem_handle = nullptr;
+     HcommMemHandle scaleup_mem_handle = nullptr;
+     // HCOMM borrows channelName until channel destruction.
+     std::vector<std::string> scaleup_mem_channel_names;
+@@ -316,12 +330,9 @@ private:
+     }
+
+     // Match registration by tag and size; UB_MEM may leave the memory type unset.
+-    uint64_t find_remote_registration(ChannelHandle channel) const {
+-        uint32_t num_mems = 0;
+-        CommMem* remote_mems = nullptr;
+-        char** mem_tags = nullptr;
+-        HCOMM_CHECK(HcommChannelGetRemoteMems(channel, &num_mems, &remote_mems, &mem_tags));
+-
++    uint64_t find_remote_registration_in_list(const uint32_t& num_mems, const CommMem* remote_mems,
++                                              char* const* mem_tags) const {
++        EP_HOST_ASSERT(num_mems > 0 and remote_mems != nullptr and mem_tags != nullptr);
+         uint64_t peer_ptr = 0;
+         int num_matches = 0;
+         for (uint32_t mem_idx = 0; mem_idx < num_mems; ++ mem_idx) {
+@@ -336,6 +347,93 @@ private:
+         return peer_ptr;
+     }
+
++    uint64_t find_remote_registration(ChannelHandle channel) const {
++        uint32_t num_mems = 0;
++        CommMem* remote_mems = nullptr;
++        char** mem_tags = nullptr;
++        HCOMM_CHECK(HcommChannelGetRemoteMems(channel, &num_mems, &remote_mems, &mem_tags));
++        return find_remote_registration_in_list(num_mems, remote_mems, mem_tags);
++    }
++
++    static std::string get_hccl_group_name(const comm::ProcessGroup& group, const int& rank_idx) {
++        namespace py = pybind11;
++        const auto npu_device = py::module_::import("torch").attr("device")("npu");
++        const auto backend = py::cast(group).attr("_get_backend")(npu_device);
++        EP_HOST_ASSERT(py::hasattr(backend, "get_hccl_comm_name") and
++                       "L0 mesh UBMEM fallback requires an HCCL-backed ProcessGroup");
++        return backend.attr("get_hccl_comm_name")(rank_idx).cast<std::string>();
++    }
++
++    std::optional<HcclChannelDesc> make_hccl_ubmem_desc(uint32_t layer, int peer_rank_idx) {
++        CommLink* links = nullptr;
++        uint32_t num_links = 0;
++        HCCL_CHECK(HcclRankGraphGetLinks(hccl_comm, layer, static_cast<uint32_t>(rank_idx),
++                                         static_cast<uint32_t>(peer_rank_idx), &links, &num_links));
++        EP_HOST_ASSERT(num_links == 0 or links != nullptr);
++        for (uint32_t i = 0; i < num_links; ++ i) {
++            const auto& link = links[i];
++            const auto proto = link.linkAttr.linkProtocol;
++            if (proto != COMM_PROTOCOL_UB_MEM)
++                continue;
++
++            HcclChannelDesc desc;
++            HCCL_CHECK(HcclChannelDescInit(&desc, 1));
++            desc.remoteRank = static_cast<uint32_t>(peer_rank_idx);
++            desc.channelProtocol = proto;
++            desc.localEndpoint.protocol = link.srcEndpointDesc.protocol;
++            desc.localEndpoint.commAddr = link.srcEndpointDesc.commAddr;
++            desc.localEndpoint.loc = link.srcEndpointDesc.loc;
++            desc.remoteEndpoint.protocol = link.dstEndpointDesc.protocol;
++            desc.remoteEndpoint.commAddr = link.dstEndpointDesc.commAddr;
++            desc.remoteEndpoint.loc = link.dstEndpointDesc.loc;
++            desc.notifyNum = 3;
++            desc.memHandles = &hccl_scaleup_mem_handle;
++            desc.memHandleNum = 1;
++            return desc;
++        }
++        return std::nullopt;
++    }
++
++    // Use the rank graph only for L0 Engram. Resolve every link before
++    // acquisition, so one missing peer cannot leave the other ranks waiting.
++    void acquire_mesh_ubmem(const comm::ProcessGroup& group, int timeout) {
++        struct Report { char error[256]; };
++        Report local{};
++        std::vector<HcclChannelDesc> descs;
++        try {
++            const auto name = get_hccl_group_name(group, rank_idx);
++            EP_HOST_ASSERT(not name.empty() and buffer_uid.size() <= HCCL_RES_TAG_MAX_LEN);
++            pybind11::gil_scoped_release release;
++            HCCL_CHECK(HcclCommGetHandleWithName(name.c_str(), &hccl_comm));
++            for (int i = 0; i < num_scaleup_ranks - 1; ++ i) {
++                const int peer = scaleup_peer_rank(i);
++                auto desc = make_hccl_ubmem_desc(0, peer);
++                TORCH_CHECK(desc.has_value(), "no layer 0 UB_MEM link to rank ", peer);
++                descs.push_back(*desc);
++            }
++            const auto mem = registration();
++            HCCL_CHECK(HcclCommMemReg(hccl_comm, buffer_uid.c_str(), &mem, &hccl_scaleup_mem_handle));
++        } catch (const std::exception& error) {
++            std::snprintf(local.error, sizeof(local.error), "%s", error.what());
++        }
++        const auto reports = comm::all_gather_fixed(group, local, timeout);
++        for (size_t rank = 0; rank < reports.size(); ++ rank)
++            TORCH_CHECK(reports[rank].error[0] == 0, "Engram mesh setup failed on rank ", rank, ": ", reports[rank].error);
++
++        // HCCL owns these channels. Never pass them to HcommChannelDestroy.
++        pybind11::gil_scoped_release release;
++        std::vector<ChannelHandle> channels(descs.size());
++        HCCL_CHECK(HcclChannelAcquire(hccl_comm, CommEngine::COMM_ENGINE_AIV, descs.data(),
++                                      static_cast<uint32_t>(descs.size()), channels.data()));
++        for (size_t i = 0; i < descs.size(); ++ i) {
++            uint32_t count = 0;
++            CommMem* remote = nullptr;
++            char** tags = nullptr;
++            HCCL_CHECK(HcclChannelGetRemoteMems(hccl_comm, channels[i], &count, &remote, &tags));
++            scaleup_peer_ptrs[descs[i].remoteRank % num_scaleup_ranks] =
++                find_remote_registration_in_list(count, remote, tags);
++        }
++    }
+     // One UBMEM channel per non-self peer of this rank's scale-up block; resolves
+     // scaleup_peer_ptrs to each remote's registered workspace address.
+     void acquire_scaleup_mem_channels(const std::vector<PeerEndpoints>& peer_entries, const int& num_cpu_timeout_secs) {
+diff --git a/deep_ep/include/deep_ep/common/exception.hpp b/deep_ep/include/deep_ep/common/exception.hpp
+index b10ac61..7e9f3e3 100644
+--- a/deep_ep/include/deep_ep/common/exception.hpp
++++ b/deep_ep/include/deep_ep/common/exception.hpp
+@@ -63,7 +63,19 @@ public:
+     } while (0)
+ #endif
+
+-// CANN declares HcclGetErrorString in its HCCL headers and exports it from libhcomm.so, so linking libhccl.so is not required.
++// CANN declares HcclGetErrorString in its HCCL headers and exports it from libhcomm.so.
++#ifndef HCCL_CHECK
++#define HCCL_CHECK(cmd) \
++    do { \
++        const auto e = (cmd); \
++        if (e != 0) { \
++            std::stringstream ss; \
++            ss << "Error code: " << static_cast<int>(e) << ", detail: " << HcclGetErrorString(static_cast<HcclResult>(e)); \
++            throw EPException("HCCL runtime", __FILE__, __LINE__, ss.str()); \
++        } \
++    } while (0)
++#endif
++
+ #ifndef HCOMM_CHECK
+ #define HCOMM_CHECK(cmd) \
+     do { \

@@ -56,7 +56,8 @@
         "deepep_offline_target.patch",
         "deepep_compiler_hash.patch",
         "deepep_cpu_offload.patch",
-        "deepep_direct_clos_eid.patch"
+        "deepep_direct_clos_eid.patch",
+        "deepep_engram_l0_mesh.patch"
       ]
     },
     "deep-select-ascend": {

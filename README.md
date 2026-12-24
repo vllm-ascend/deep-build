@@ -52,6 +52,24 @@ Groups spanning multiple domains retain HCOMM endpoint enumeration.
 Mismatched planes within a domain, a stale device mapping or an invalid
 direct EID fail initialization. Use the same patched wheel on every rank.
 
+### Engram on layer-0 mesh
+
+On a host without layer 1, Engram can resolve a UB_MEM link to each local
+peer from the HCCL rank graph. This adapts the mesh path from
+[DeepEP-Ascend #36](https://github.com/deepseek-ai/DeepEP-Ascend/pull/36)
+by zyz111222. Use an HCCL process group and leave `HCCL_OP_EXPANSION_MODE`
+unset for the mesh smoke test.
+
+All ranks must agree on the topology. A malformed layer 1 still fails the
+CLOS checks. A missing local peer link fails mesh setup. Mesh supplies no
+scale-up Jetty channels or connectivity between hosts. The existing
+scale-out and host storage domain requirements still apply.
+
+To check both CPU and HBM storage with the patched wheel on one eight-device
+host, run `torchrun --standalone --nproc-per-node=8 tests/engram_dual_storage.py`.
+To check discovery with synthetic reports and a real process group, run
+`torchrun --standalone --nproc-per-node=8 tests/engram_mesh_topology.py`.
+
 ## Build Locally
 
 No NPU device is required. Inside an AArch64 CANN base container:
