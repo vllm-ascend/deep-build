@@ -426,3 +426,67 @@ def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
     )
     with pytest.raises(AssertionError, match="Missing non-paged mqa_logits signatures"):
         tci.verify_bundle(missing_fp8_36, run_dg_scan=False)
+
+
+def test_deepgemm_megamoe_perf_patch_registered_and_clean():
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text())
+    patches = manifest["packages"]["deep-gemm-ascend"]["patches"]
+    assert "deepgemm_megamoe_perf.patch" in patches
+    patch_text = (REPO_ROOT / "patches" / "deepgemm_megamoe_perf.patch").read_text()
+    assert "deep_gemm/include/deep_gemm/mega_moe.hpp" in patch_text
+    assert "csrc/jit_kernels/mega_moe.hpp" in patch_text
+    build_src = (REPO_ROOT / "build" / "build_deep_gemm.py").read_text()
+    assert '"deepgemm_megamoe_perf.patch"' in build_src
+
+    # Regression guards for P0-1 (Direct-L2 pull pacing), P0-2 (Dual-AIV pull cap), P0-3 & P1-1 (auto low_latency),
+    # EP>=16 Dual-AIV contention guard (max_mbar <= 3 at EP>=16, <= 24 at EP<=8), and EP>=16 epilogue/push balance:
+    assert "kPacePull = kLowLatency and (not kUseDirectL2) and (kConfig.intermediate_hidden >= 4096u)" in patch_text
+    assert "max_pool_block_idx" in patch_text
+    assert "const bool wgt_done = (wgt.phase == sched::BlockPhase::kDone);" in patch_text
+    assert "is_low_latency = upstream_low_latency or decode_low_latency;" in patch_text
+    assert "max_routes <= mega_moe::layout::kNumFastSrcSlotsPerExpert" in patch_text
+    assert "const uint64_t max_mbar = (kConfig.num_ranks >= 16u) ? 3ull : 24ull;" in patch_text
+    assert "if (total_routed > max_mbar * E)" in patch_text
+    assert "kRingStep = (kUseDualAIV or (kLowLatency and kConfig.num_ranks >= 16u)) ? 4u : kNumCompletionMBlocks;" in patch_text
+    assert "epi_drain_steps = (kUseDualAIV or (kLowLatency and kConfig.num_ranks >= 16u)) ? 8u : 1u;" in patch_text
+
+
+def test_deepgemm_megamoe_auto_low_latency_invariants():
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "build"))
+    import precompile_deepgemm as pg
+
+    def ceil_div(a: int, b: int) -> int:
+        return (a + b - 1) // b
+
+    def upstream_ll(e_loc: int, cap: int, k: int) -> bool:
+        exp_m = e_loc * ceil_div(cap * k, e_loc * 256)
+        return e_loc <= 16 and exp_m <= 16
+
+    def patched_ll(e_loc: int, cap: int, k: int) -> bool:
+        max_routes = cap * k
+        return upstream_ll(e_loc, cap, k) or (max_routes <= 4096 and ceil_div(max_routes, e_loc) <= 256)
+
+    # P0-3: auto low_latency must never exceed kNumFastSrcSlotsPerExpert (4096) worst-case routes (even with duplicates).
+    assert patched_ll(384 // 8, 1024, 6) is False
+    assert patched_ll(384 // 8, 512, 6) is True
+
+    # P1-1: previously upstream low_latency=True configs (e.g. EP8 E32 K6 cap=256) must NEVER be demoted to streaming.
+    assert upstream_ll(32 // 8, 256, 6) is True
+    assert patched_ll(32 // 8, 256, 6) is True
+
+    # Verify across all 110 MegaMoE precompile configurations: zero True->False demotions and max_routes <= 4096 whenever True.
+    for ranks, caps in pg.MOE_RANK_MAX_TOKENS.items():
+        specs = [pg.TARGET_MOE, pg.DSPARK_MOE, pg.DSPARK_MOE]
+        if ranks == 8:
+            specs.extend([pg.EPLB_TARGET_MOE, pg.DSPARK_MOE])
+        for experts, topk, _ in specs:
+            e_loc = experts // ranks
+            for cap in caps:
+                u = upstream_ll(e_loc, cap, topk)
+                p = patched_ll(e_loc, cap, topk)
+                if u:
+                    assert p is True, f"Demoted upstream low_latency config: EP={ranks} E={experts} K={topk} cap={cap}"
+                if p:
+                    assert cap * topk <= 4096, f"Auto low_latency exceeded fast_src_metadata cap: EP={ranks} E={experts} K={topk} cap={cap}"
