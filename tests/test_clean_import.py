@@ -2,6 +2,7 @@
 """Verify clean installation of external deep-series wheels in a CPU-only container."""
 
 import argparse
+import inspect
 import os
 import sys
 import tempfile
@@ -90,6 +91,15 @@ def main() -> int:
 
     if "deep-gemm-ascend" in selected:
         import deep_gemm
+        from deep_gemm.mega import SymmBuffer, fp8_fp4_mega_moe
+
+        assert hasattr(deep_gemm._C, "compile_mega_moe_offline")
+        assert hasattr(deep_gemm._C, "get_mega_moe_balance_metrics")
+        assert hasattr(SymmBuffer, "balance_metrics")
+        assert inspect.signature(SymmBuffer).parameters["load_balance"].default is False
+        params = inspect.signature(fp8_fp4_mega_moe).parameters
+        assert params["low_latency"].default is None
+        assert params["timer"].default is None
         assert hasattr(deep_gemm._C, "set_projection_cache_only")
         assert hasattr(deep_gemm._C, "ProjectionCacheMiss")
         assert hasattr(deep_gemm._C, "set_offline_device")

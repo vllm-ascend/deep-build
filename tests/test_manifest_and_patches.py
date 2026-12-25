@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """L1 fast static tests: manifest schema, patch files, and Python syntax."""
 
+import ast
 import json
 import py_compile
 import re
@@ -15,6 +16,26 @@ EXPECTED_PACKAGES = {
     "flash-mla-ascend",
     "tile-kernels",
 }
+
+
+def test_deep_gemm_patch_order():
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    entries = manifest["packages"]["deep-gemm-ascend"]["patches"]
+    patches = [name for name in entries if name.endswith(".patch")]
+    assert patches[-1] == "deepgemm_moonep_megamoe.patch"
+    assert len(patches) == len(set(patches))
+    for name in patches:
+        path = REPO_ROOT / "patches" / name
+        assert path.is_file() and path.stat().st_size > 0, name
+
+    script = REPO_ROOT / "build" / "build_deep_gemm.py"
+    loops = [
+        node for node in ast.walk(ast.parse(script.read_text(encoding="utf-8")))
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name)
+        and node.target.id == "patch_name"
+    ]
+    assert len(loops) == 1
+    assert list(ast.literal_eval(loops[0].iter)) == patches
 
 
 def test_manifest_schema_and_commits():
