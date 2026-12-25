@@ -1,5 +1,5 @@
 diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
-index 4c0fe01643f05fab262f1873fd97cf4546d60b89..942ddcde0e04bd321c73b34029f0be1d28aa86f4 100644
+index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c4ecefaff 100644
 --- a/csrc/apis/mega_moe.hpp
 +++ b/csrc/apis/mega_moe.hpp
 @@ -27,10 +27,17 @@ namespace py = pybind11;
@@ -132,17 +132,24 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..942ddcde0e04bd321c73b34029f0be1d
      });
  }
 
-@@ -242,11 +282,11 @@ static void compile_mega_moe_offline(
+@@ -236,17 +276,17 @@ static void compile_mega_moe_offline(
+     uint32_t num_topk, uint32_t hidden, uint32_t intermediate_hidden,
+     uint32_t num_shared_experts, bool y_is_fp32, bool has_rms_weight,
+     const std::optional<bool>& low_latency,
+-    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0) {
++    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0, bool load_balance = false) {
+     DJ_HOST_ASSERT(runtime->get_dry_run(), "compile_mega_moe_offline requires dry_run=True");
+     DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
      const auto workspace = [&]() -> layout::Workspace {
          const auto raw_ws = get_workspace(
              num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
 -            hidden, intermediate_hidden, num_shared_experts);
-+            hidden, intermediate_hidden, num_shared_experts, /*load_balance=*/false);
++            hidden, intermediate_hidden, num_shared_experts, load_balance);
          if (base_num_experts > 0) {
              const auto base_ws = get_workspace(
                  num_ranks, base_num_experts, num_max_tokens_per_rank, base_num_topk,
 -                hidden, intermediate_hidden, num_shared_experts);
-+                hidden, intermediate_hidden, num_shared_experts, /*load_balance=*/false);
++                hidden, intermediate_hidden, num_shared_experts, load_balance);
              return layout::Workspace{raw_ws.config, base_ws.num_max_progress_blocks};
          }
          return raw_ws;
@@ -169,7 +176,7 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..942ddcde0e04bd321c73b34029f0be1d
      m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
            py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
            py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
-@@ -287,7 +332,8 @@ static void register_apis(py::module_& m) {
+@@ -287,13 +332,14 @@ static void register_apis(py::module_& m) {
            py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
            py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
            py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
@@ -179,8 +186,15 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..942ddcde0e04bd321c73b34029f0be1d
      m.def("compile_mega_moe_offline", &compile_mega_moe_offline,
            py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"),
            py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"),
+           py::arg("num_shared_experts") = 0, py::arg("y_is_fp32") = false,
+           py::arg("has_rms_weight") = false, py::arg("low_latency") = py::none(),
+-          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0);
++          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0, py::arg("load_balance") = false);
+ }
+
+ } // namespace deep_gemm::mega_moe
 diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
-index d4db1bb91adea887690b97418660a9f9e24ccdc6..129603400741139edaef2ad177bc301493d3e954 100644
+index d4db1bb91adea887690b97418660a9f9e24ccdc6..e2179a96bd78e0758f9bf9fbceb07ea9c34b53bb 100644
 --- a/csrc/jit_kernels/mega_moe.hpp
 +++ b/csrc/jit_kernels/mega_moe.hpp
 @@ -3,6 +3,7 @@
@@ -200,18 +214,7 @@ index d4db1bb91adea887690b97418660a9f9e24ccdc6..129603400741139edaef2ad177bc3014
  };
 
  static void launch_mega_moe(const MegaMoEArgs& args) {
-@@ -27,7 +30,9 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
-     const auto& config = workspace.config;
-     const auto num_local_experts = config.num_experts / config.num_ranks;
-     bool is_low_latency = false;
--    if (args.low_latency.has_value()) {
-+    if (config.load_balance) {
-+        DJ_HOST_ASSERT(not args.low_latency.value_or(false), "MegaMoE load balancing requires the streaming kernel");
-+    } else if (args.low_latency.has_value()) {
-         is_low_latency = args.low_latency.value();
-         if (is_low_latency)
-             DJ_HOST_ASSERT(args.num_tokens <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
-@@ -43,7 +48,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
+@@ -43,7 +46,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
  #include <deep_gemm/mega_moe.hpp>
 
  static void __instantiate() {{
@@ -221,7 +224,7 @@ index d4db1bb91adea887690b97418660a9f9e24ccdc6..129603400741139edaef2ad177bc3014
  }}
 
  )",
-@@ -51,7 +57,7 @@ static void __instantiate() {{
+@@ -51,7 +55,7 @@ static void __instantiate() {{
          config.num_topk, config.hidden, config.intermediate_hidden,
          is_low_latency, workspace.num_max_progress_blocks,
          args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
@@ -230,7 +233,7 @@ index d4db1bb91adea887690b97418660a9f9e24ccdc6..129603400741139edaef2ad177bc3014
      if (runtime->get_dry_run()) {
          jit->compile_without_load("mega_moe", code);
          return;
-@@ -61,7 +67,7 @@ static void __instantiate() {{
+@@ -61,7 +65,7 @@ static void __instantiate() {{
      const auto stream = get_current_npu_stream();
      jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                  args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
@@ -1197,7 +1200,7 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 
      constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
 diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
-index f9f2847d9581c5364c36b735cd4963107bb276fd..5f689aed773bbacb9587cefff5790d2411c4004a 100644
+index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2fc06ad519 100644
 --- a/deep_gemm/include/deep_gemm/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
 @@ -2,9 +2,11 @@
@@ -1616,7 +1619,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..5f689aed773bbacb9587cefff5790d24
                    (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
 
      static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
-+    static_assert(not kLoadBalance or (not kLowLatency and kNumRanks > 1 and kNumRanks <= layout::kMaxBalanceRanks and
++    static_assert(not kLoadBalance or (kNumRanks > 1 and kNumRanks <= layout::kMaxBalanceRanks and
 +                                       kConfig.expert_slots <= layout::kNumMaxExperts / kNumRanks));
      asc_init();
      const uint32_t core_idx = static_cast<uint32_t>(block_idx);
@@ -2409,14 +2412,14 @@ index 8deb17915b564bf851ca872576dcfaeaf069a06c..cf4ae7d55b2f1948a12b6062fd80ee26
  )
 +from .timer import TIMER_REGION_BYTES, TIMER_REGION_SLOTS, allocate_timer, timer_bytes
 diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
-index e437f6775aa20945192dc646add86d5805f05449..93e891b849283362d3df42e0fb3cb1a1fc242641 100644
+index e437f6775aa20945192dc646add86d5805f05449..dfb90de4f8757a086df2635221802ea3d38de2e2 100644
 --- a/deep_gemm/mega/inference.py
 +++ b/deep_gemm/mega/inference.py
 @@ -17,6 +17,8 @@ class SymmBuffer:
      Registered allocations stay in the pool until process exit; destroy() does not free HBM.
      Allocation order and buffer/handle owner lifetimes must match across ranks.
      Use base to share one allocation across sequential configurations.
-+    Set load_balance on every rank to enable routed expert replicas in streaming mode.
++    Set load_balance on every rank to enable routed expert replicas in either kernel mode.
 +    Reused views must use the same load_balance setting as the base.
      Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
      Views become invalid when the last owner releases its lease, even if the views are retained
@@ -2480,7 +2483,7 @@ index e437f6775aa20945192dc646add86d5805f05449..93e891b849283362d3df42e0fb3cb1a1
 
      If `low_latency` is specified, all ranks in the group must pass the same value;
      `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
-+    With `sym_buffer.load_balance` enabled, pass `low_latency=False` or leave it unset.
++    Kernel selection is independent of `sym_buffer.load_balance`. Leave `low_latency` unset for automatic selection.
 +
 +    Pass `timer` to record a CANN-layout-compatible pipeline trace: a contiguous int64 tensor of
 +    `deep_gemm.mega.timer.TIMER_REGION_SLOTS` elements on the output device, kept alive until the
@@ -2523,7 +2526,7 @@ index 0000000000000000000000000000000000000000..812052a6262cb2c3ba884fc89cbab95a
 +    """Host snapshot of a finished timer region, ready to be written as timer_tail.bin."""
 +    return timer.detach().cpu().contiguous().numpy().tobytes()
 diff --git a/tests/test_mega_moe.py b/tests/test_mega_moe.py
-index 50083080300a35f1275729afb539529f6d8f2796..7df75f2518fbf9d8bffa181e27c30700f4138524 100644
+index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede0216477d31 100644
 --- a/tests/test_mega_moe.py
 +++ b/tests/test_mega_moe.py
 @@ -30,7 +30,9 @@ def check_output(output, combined, rms_weight=None, rms_eps=None):
@@ -2622,7 +2625,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..7df75f2518fbf9d8bffa181e27c30700
      for run_idx in range(num_runs + 2):
          # Alternate inputs, ending on the original seed for benchmarking
          seed_offset = run_idx % 2 if run_idx < num_runs + 1 else 0
-@@ -244,11 +266,17 @@ def check_correctness(case, num_runs, low_latency=None):
+@@ -244,6 +266,12 @@ def check_correctness(case, num_runs, low_latency=None):
          case.y.fill_(float('nan'))
          output = case.run_fused(stats, low_latency=low_latency)
          if seed_offset not in references:
@@ -2635,12 +2638,6 @@ index 50083080300a35f1275729afb539529f6d8f2796..7df75f2518fbf9d8bffa181e27c30700
              if case.rms_weight is not None:
                  unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                                low_latency=low_latency)
-                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
--            if low_latency is None and seed_offset == 0:
-+            if low_latency is None and seed_offset == 0 and not buffer.load_balance:
-                 if case.y.size(0) <= 4096:
-                     for mode in (True, False):
-                         alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
 @@ -269,16 +297,51 @@ def check_correctness(case, num_runs, low_latency=None):
              recv_counts = torch.bincount(topk_idx, minlength=buffer.num_experts).to(device=output.device, dtype=torch.int32)
              dist.all_reduce(recv_counts, group=buffer.group)
@@ -2773,17 +2770,15 @@ index 50083080300a35f1275729afb539529f6d8f2796..7df75f2518fbf9d8bffa181e27c30700
              case.create_inputs(num_tokens)
 
          try:
-@@ -367,7 +442,9 @@ def test(local_rank, args):
+@@ -367,6 +442,8 @@ def test(local_rank, args):
                      case.run_fused(low_latency=args.low_latency)
                      if args.rms_norm:
                          case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
--                    if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
 +                    if home_buffer is not None:
 +                        case.run_fused(low_latency=False, buffer=home_buffer)
-+                    if not args.load_balance and not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
+                     if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
                          case.run_fused(low_latency=True)
                          case.run_fused(low_latency=False)
-             finally:
 @@ -376,6 +453,8 @@ def test(local_rank, args):
              for _, _, _, num_tokens, _, _, _ in configs:
                  case_idx += 1
@@ -2821,7 +2816,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..7df75f2518fbf9d8bffa181e27c30700
 +                        help='routing distribution: uniform, expert-skewed, hot-expert, or rank-targeted hot')
 +    parser.add_argument('--routing-peak-ratio', type=float, default=1.5,
 +                        help='expected input rank peak/mean routed-row ratio for rank-hot')
-+    parser.add_argument('--load-balance', action='store_true', help='enable routed expert replicas in streaming mode')
++    parser.add_argument('--load-balance', action='store_true', help='enable routed expert replicas')
      parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='auto',
                          help='override low_latency mode (default: auto)')
      parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
@@ -2830,12 +2825,9 @@ index 50083080300a35f1275729afb539529f6d8f2796..7df75f2518fbf9d8bffa181e27c30700
      parser.add_argument('--skip-correctness', action='store_true')
      parser.add_argument('--skip-prof', action='store_true')
      parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
-@@ -432,8 +519,11 @@ if __name__ == '__main__':
-     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+@@ -433,7 +520,8 @@ if __name__ == '__main__':
      if args.rms_norm and args.rms_eps is None:
          parser.error('--rms-eps is required when --rms-norm=1')
-+    if args.load_balance and args.low_latency is True:
-+        parser.error('--load-balance requires streaming mode')
 
 -    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
 +    args.skip_correctness |= args.num_correctness_tests == 0 or (
@@ -3218,11 +3210,11 @@ index 0000000000000000000000000000000000000000..1e9ebc830c46a888750c5b47c1f04676
 +}
 diff --git a/tests/test_mega_moe_dataset.py b/tests/test_mega_moe_dataset.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8dde4e27889e01774f07de446adab4e74aea41e8
+index 0000000000000000000000000000000000000000..8d6fe77b3b622cd559c310f7ae8080dccdcef14b
 --- /dev/null
 +++ b/tests/test_mega_moe_dataset.py
-@@ -0,0 +1,262 @@
-+"""Run the fused MegaMoE kernel with a routing dataset: plain streaming vs load balance.
+@@ -0,0 +1,264 @@
++"""Run the fused MegaMoE kernel with a routing dataset: plain vs load balance.
 +
 +A dataset directory holds one sub-directory per routing case, each with `topk_ids.npz` (`topk_ids` of shape
 +[world_size, tokens_per_rank, topk], int32, rank = expert_id // experts_per_rank) and `metadata.json`, for example
@@ -3230,7 +3222,7 @@ index 0000000000000000000000000000000000000000..8dde4e27889e01774f07de446adab4e7
 +routing comes from the dataset. Every rank runs the same cases in the same order. For each case this script
 +
 +  1. feeds every rank its routing rows,
-+  2. checks the balanced kernel against the plain streaming kernel on the same inputs,
++  2. checks the balanced kernel against the plain kernel on the same inputs,
 +  3. measures both kernels with msprof with the timer off: worst-rank kernel time, the input rank peak/mean ratio
 +     and the balance metrics (the order of the two kernels alternates between cases),
 +  4. for --trace-cases, captures timer traces of both kernels in ep_test's dump layout:
@@ -3331,7 +3323,7 @@ index 0000000000000000000000000000000000000000..8dde4e27889e01774f07de446adab4e7
 +            out, case.transformed_l1_weights, case.transformed_l2_weights, buffer,
 +            shared_l1_weights=case.transformed_shared_l1_weights,
 +            shared_l2_weights=case.transformed_shared_l2_weights,
-+            activation_clamp=case.activation_clamp, low_latency=False, timer=timer_arg)
++            activation_clamp=case.activation_clamp, low_latency=args.low_latency, timer=timer_arg)
 +        return out
 +
 +    profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast',
@@ -3374,7 +3366,7 @@ index 0000000000000000000000000000000000000000..8dde4e27889e01774f07de446adab4e7
 +            else:
 +                # Alternate the order from case to case so a slow drift does not favour one kernel
 +                order = list(buffers) if index % 2 == 0 else list(buffers)[::-1]
-+                us = {v: profile(partial(case.run_fused, use_rms_norm=False, low_latency=False,
++                us = {v: profile(partial(case.run_fused, use_rms_norm=False, low_latency=args.low_latency,
 +                                         buffer=buffers[v])).dur_us for v in order}
 +            recv = torch.stack(dist_gather(case.buffer.expert_recv_count.sum().to(torch.float32)))
 +            if not args.skip_perf:
@@ -3434,7 +3426,7 @@ index 0000000000000000000000000000000000000000..8dde4e27889e01774f07de446adab4e7
 +                        'shared': args.num_shared_experts, 'mma_type': 'fp8xfp4', 'routing_file': str(dataset / name),
 +                        'routing_rank_peak_mean': dataset_peak, 'routing_loads': loads,
 +                        'input_rank_peak_mean': float(recv.amax() / recv.mean()),
-+                        'load_balance': variant == 'balance', 'low_latency': False, 'iters': args.iters,
++                        'load_balance': variant == 'balance', 'low_latency': args.low_latency, 'iters': args.iters,
 +                        'chosen_iter': chosen, 'iter_worst_rank_kernel_us': worst_iter,
 +                        'timer_region_bytes': len(tail), 'timer_protocol': 'cann-timer-a5-layout',
 +                    }, indent=2) + '\n')
@@ -3470,12 +3462,14 @@ index 0000000000000000000000000000000000000000..8dde4e27889e01774f07de446adab4e7
 +    parser.add_argument('--num-max-tokens-per-rank', type=int, default=0, help='0: same as the dataset tokens')
 +    parser.add_argument('--num-warmups', type=int, default=10)
 +    parser.add_argument('--num-tests', type=int, default=30)
++    parser.add_argument('--low-latency', choices=('0', '1'), default='0', help='kernel mode for both variants')
 +    parser.add_argument('--skip-correctness', action='store_true')
 +    parser.add_argument('--skip-perf', action='store_true')
 +    parser.add_argument('--trace-cases', nargs='*', default=[], help='cases to capture timer traces for')
 +    parser.add_argument('--iters', type=int, default=8, help='measured timer-on calls; the network-median one is kept')
 +    parser.add_argument('--dump-dir', default=None, help='write ep_test-layout timer dumps here')
 +    args = parser.parse_args()
++    args.low_latency = args.low_latency == '1'
 +    if args.trace_cases and not args.dump_dir:
 +        parser.error('--trace-cases requires --dump-dir')
 +
@@ -3486,15 +3480,15 @@ index 0000000000000000000000000000000000000000..8dde4e27889e01774f07de446adab4e7
 +    torch.multiprocessing.spawn(test, args=(args,), nprocs=args.num_processes)
 diff --git a/tests/test_mega_moe_timer.py b/tests/test_mega_moe_timer.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..027cccc761e121780e9b9b2d87d0a96305069455
+index 0000000000000000000000000000000000000000..157b4aae8e1b31410384832c88ecfc68106bb193
 --- /dev/null
 +++ b/tests/test_mega_moe_timer.py
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,198 @@
 +"""Capture CANN timer-a5 layout pipeline traces of the fused MegaMoE kernel (the opt-in `timer` tensor).
 +
 +The inputs and models are those of `test_mega_moe.py`, including `--routing hot`. Every kernel variant is run with
 +the timer off and on: the timer-on output must be bitwise equal to the timer-off output, and with `--load-balance`
-+the balanced kernel must match the plain streaming kernel (outputs are NaN-prefilled first).
++the balanced kernel must match the plain kernel in the same mode (outputs are NaN-prefilled first).
 +
 +Following ep_test's capture discipline, the timer region is zeroed and the ranks are aligned with an all_reduce
 +before every measured call; of `--iters` calls, the one whose worst-rank kernel time is the network median is
@@ -3562,7 +3556,7 @@ index 0000000000000000000000000000000000000000..027cccc761e121780e9b9b2d87d0a963
 +                       args.num_max_tokens_per_rank, args.num_shared_experts, with_baseline=False, base=base,
 +                       routing=args.routing, routing_peak_ratio=args.routing_peak_ratio,
 +                       load_balance=args.load_balance)
-+    # The plain streaming kernel on the same weights and inputs is the reference of the balanced kernel
++    # The plain kernel in the same mode on the same weights and inputs is the reference of the balanced kernel
 +    home = deep_gemm.SymmBuffer(group, *shape, num_shared_experts=args.num_shared_experts) \
 +        if args.load_balance else case.buffer
 +    case.create_inputs(args.num_tokens)
@@ -3676,13 +3670,11 @@ index 0000000000000000000000000000000000000000..027cccc761e121780e9b9b2d87d0a963
 +    parser.add_argument('--routing', choices=['uniform', 'skew', 'hot', 'rank-hot'], default='hot')
 +    parser.add_argument('--routing-peak-ratio', type=float, default=1.5,
 +                        help='expected input rank peak/mean routed-row ratio for rank-hot')
-+    parser.add_argument('--load-balance', action='store_true', help='also capture the load-balance kernel (streaming)')
-+    parser.add_argument('--low-latency', choices=('0', '1'), default='0', help='plain kernel only')
++    parser.add_argument('--load-balance', action='store_true', help='also capture the load-balance kernel')
++    parser.add_argument('--low-latency', choices=('0', '1'), default='0', help='kernel mode for both plain and balanced runs')
 +    parser.add_argument('--iters', type=int, default=8, help='measured calls; the network-median one is kept')
 +    parser.add_argument('--dump-dir', default=None, help='write ep_test-layout dumps here')
 +    args = parser.parse_args()
-+    if args.load_balance and args.low_latency == '1':
-+        parser.error('--load-balance requires streaming mode')
 +    args.low_latency = args.low_latency == '1'
 +
 +    print(f'Capturing MegaMoE timer traces: tokens={args.num_tokens} H/I={args.hidden}/{args.intermediate_hidden} '
