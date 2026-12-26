@@ -56,6 +56,13 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
         missing_fam = REQUIRED_DG_FAMILIES - families
         assert not missing_fam, f"Missing DeepGEMM families: {missing_fam}"
         assert set(dg_manifest.get("covered_ep_sizes", [])) >= {8, 16, 32, 64, 128}
+        expected_w8a8_profiles = json.loads(
+            (Path(__file__).resolve().parents[1] / "manifest.json").read_text(encoding="utf-8")
+        ).get("w8a8_moe_profiles", [])
+        assert dg_manifest.get("w8a8_moe_profiles") == expected_w8a8_profiles, (
+            f"dg_jit manifest w8a8_moe_profiles mismatch: got {dg_manifest.get('w8a8_moe_profiles')!r}, "
+            f"expected {expected_w8a8_profiles!r}"
+        )
         core_configs = dg_manifest.get("core_configs", [[32, 64]])
         assert core_configs, "dg_jit manifest core_configs must not be empty"
         mqa_sigs: set[tuple[str, int]] = set()

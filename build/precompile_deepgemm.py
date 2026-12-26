@@ -11,6 +11,8 @@ Covers shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
                 EP8/16/32/64/128, max_tokens 256..32768, low_latency True/False)
   - PR #24482: Non-paged MQA (FP4/FP8) + C1/C2 Paged MQA & Paged Sparse MQA (page=64/128,
                page_stride=67584/36864/18432/compact, blk=8/16, tokens=1/4/8/16/32/64, FP4/FP8, FIRST/REUSE)
+  - PR #24450: W8A8 MXFP8 (FP8xFP8) MegaMoE profiles from manifest.json (e.g. GLM 6144x2048, 256e/top8,
+               EP8/16/32, Decode mnbt=360 & Prefill mnbt=16384/32768, shared experts 0/1, low_latency True/False)
 """
 
 import argparse
@@ -24,6 +26,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from time import perf_counter
+
+from common import load_manifest
 
 HIDDEN_SIZE = 5120
 VOCAB_SIZE = 129280
@@ -225,6 +229,12 @@ def _build_mega_gate_and_moe_tasks(dg):
                     (f"PR24148:MegaGate[{tag},fr={int(fix_route)},img={int(has_image_bias)},{sub_rows[0]}..{sub_rows[-1]}]", _gate_batch)
                 )
 
+    return tasks + _build_w4a8_moe_tasks(dg)
+
+
+def _build_w4a8_moe_tasks(dg):
+    """Preserve the existing Target and DSpark FP8xFP4 MegaMoE cache coverage."""
+    tasks = []
     # MegaMoE: Target (standalone) + DSpark (standalone AND shared_base with Target!),
     # plus EP8 EPLB (+32 redundant experts -> 416) and its matching DSpark shared_base.
     for ranks, max_toks_list in MOE_RANK_MAX_TOKENS.items():
@@ -264,6 +274,42 @@ def _build_mega_gate_and_moe_tasks(dg):
                         )
 
                     tasks.append((f"PR24148:MegaMoE[{tag},ep={ranks},mt={max_toks},ll={int(ll)}]", _moe))
+    return tasks
+
+
+def _build_w8a8_moe_tasks(dg):
+    """Precompile W8A8 MXFP8 (FP8xFP8) MegaMoE kernels configured in manifest.json."""
+    tasks = []
+    for profile in load_manifest().get("w8a8_moe_profiles", []):
+        for ranks in profile["ep_sizes"]:
+            for capacity in profile["capacities"]:
+                ll_modes = (True, False) if capacity <= 4096 else (False,)
+                for shared in profile["shared_experts"]:
+                    for low_latency in ll_modes:
+                        kwargs = dict(
+                            num_ranks=ranks,
+                            num_experts=profile["num_experts"],
+                            num_max_tokens_per_rank=capacity,
+                            num_topk=profile["num_topk"],
+                            hidden=profile["hidden"],
+                            intermediate_hidden=profile["intermediate_hidden"],
+                            num_shared_experts=shared,
+                            y_is_fp32=False,
+                            has_rms_weight=False,
+                            low_latency=low_latency,
+                            base_num_experts=0,
+                            base_num_topk=0,
+                            routed_fp8=True,
+                        )
+
+                        def _moe(params=kwargs):
+                            dg._C.compile_mega_moe_offline(**params)
+
+                        name = (
+                            f"PR24450:MegaMoE[{profile['name']},ep={ranks},mt={capacity},"
+                            f"shared={shared},ll={int(low_latency)}]"
+                        )
+                        tasks.append((name, _moe))
     return tasks
 
 
@@ -380,11 +426,19 @@ def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_
     if verify:
         dg._C.set_projection_cache_only(True)
         try:
-            for name, fn in [*_build_projection_tasks(dg), *_build_lmhead_tasks(dg)]:
+            for name, fn in [
+                *_build_projection_tasks(dg),
+                *_build_lmhead_tasks(dg),
+                *_build_w4a8_moe_tasks(dg),
+                *_build_w8a8_moe_tasks(dg),
+            ]:
                 fn()
         finally:
             dg._C.set_projection_cache_only(False)
-        print(f"[PASS] Pure-CPU projection + LMHead cache-only verification passed in {perf_counter() - started:.2f}s", flush=True)
+        print(
+            f"[PASS] Pure-CPU projection, LMHead, W4A8 & W8A8 MegaMoE cache-only verification passed in {perf_counter() - started:.2f}s",
+            flush=True,
+        )
         return
 
     tasks = [
@@ -392,6 +446,7 @@ def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_
         *_build_lmhead_tasks(dg),
         *_build_mega_mhc_tasks(dg),
         *_build_mega_gate_and_moe_tasks(dg),
+        *_build_w8a8_moe_tasks(dg),
         *_build_mqa_tasks(dg),
     ]
     print(f"Precompiling {len(tasks)} shape groups across all 6 PRs (EP8/16/32/64/128, Prefill & Decode) with {workers} workers...", flush=True)
@@ -445,9 +500,10 @@ def write_manifest_and_pack(
         "num_vec_cores": core_configs[0][1],
         "core_configs": [[aic, vec] for aic, vec in core_configs],
         "deep_gemm_version": deep_gemm.__version__,
-        "covered_prs": ["#24151", "#24148", "#24599", "#24480", "#24482"],
+        "covered_prs": ["#24151", "#24148", "#24599", "#24480", "#24482", "#24450"],
         "covered_ep_sizes": sorted(MOE_RANK_MAX_TOKENS.keys()),
-        "covered_modes": ["Prefill-EP8", "Decode-EP8/16/32/64/128", "DSpark-shared-base"],
+        "covered_modes": ["Prefill-EP8", "Decode-EP8/16/32/64/128", "DSpark-shared-base", "W8A8-MegaMoE"],
+        "w8a8_moe_profiles": load_manifest().get("w8a8_moe_profiles", []),
         "bisheng_version": bisheng_ver,
         "ld_lld_version": lld_ver,
         "kernel_count": len(kernels),

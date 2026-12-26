@@ -385,9 +385,11 @@ def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
     import test_cache_integrity as tci
 
-    def _build_wheel(path: Path, mqa_entries: list[tuple[str, str]]) -> Path:
+    def _build_wheel(path: Path, mqa_entries: list[tuple[str, str]], w8a8_profiles: list | None = None) -> Path:
         root = "deep_jit_cache_a5/cache"
         dg_count = (len(tci.REQUIRED_DG_FAMILIES) - 1) + len(mqa_entries)
+        if w8a8_profiles is None:
+            w8a8_profiles = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))["w8a8_moe_profiles"]
         with ZipFile(path, "w") as zf:
             zf.writestr("deep_jit_cache_a5/__init__.py", "")
             zf.writestr(
@@ -396,7 +398,13 @@ def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
             )
             zf.writestr(
                 f"{root}/dg_jit/manifest.json",
-                json.dumps({"core_configs": [[32, 64], [36, 72]], "covered_ep_sizes": [8, 16, 32, 64, 128]}),
+                json.dumps(
+                    {
+                        "core_configs": [[32, 64], [36, 72]],
+                        "covered_ep_sizes": [8, 16, 32, 64, 128],
+                        "w8a8_moe_profiles": w8a8_profiles,
+                    }
+                ),
             )
             for fam in sorted(tci.REQUIRED_DG_FAMILIES - {"mqa_logits"}):
                 zf.writestr(f"{root}/dg_jit/cache/{fam}.0000/.committed", "")
@@ -426,3 +434,83 @@ def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
     )
     with pytest.raises(AssertionError, match="Missing non-paged mqa_logits signatures"):
         tci.verify_bundle(missing_fp8_36, run_dg_scan=False)
+
+    missing_w8a8_profiles = _build_wheel(
+        tmp_path / "missing_w8a8.whl",
+        [("true", "32"), ("false", "32"), ("true", "36"), ("false", "36")],
+        w8a8_profiles=[],
+    )
+    with pytest.raises(AssertionError, match="w8a8_moe_profiles mismatch"):
+        tci.verify_bundle(missing_w8a8_profiles, run_dg_scan=False)
+
+
+def test_deepgemm_source_patch_order_and_w8a8_contract(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
+    from build_deep_gemm import SOURCE_PATCHES
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    patches = manifest["packages"]["deep-gemm-ascend"]["patches"]
+    assert SOURCE_PATCHES == tuple(name for name in patches if name.endswith(".patch"))
+    assert SOURCE_PATCHES.index("deepgemm_offline_target.patch") < SOURCE_PATCHES.index("deepgemm_w8a8_megamoe.patch")
+    assert SOURCE_PATCHES.index("deepgemm_36core_compat.patch") < SOURCE_PATCHES.index("deepgemm_w8a8_megamoe.patch")
+
+    patch_bytes = (REPO_ROOT / "patches" / "deepgemm_w8a8_megamoe.patch").read_bytes()
+    assert b"\r\n" not in patch_bytes, "Patch file must use LF line endings"
+    patch_text = patch_bytes.decode("utf-8")
+    touched_files = [
+        line.removeprefix("+++ b/")
+        for line in patch_text.splitlines()
+        if line.startswith("+++ b/")
+    ]
+    assert touched_files == [
+        "csrc/apis/mega_moe.hpp",
+        "csrc/jit_kernels/mega_moe.hpp",
+        "deep_gemm/include/deep_gemm/mega_moe.hpp",
+        "deep_gemm/mega/inference.py",
+    ]
+    for token in ("fp8xfp8", "kRoutedFP8", "routed_fp8", "projection_cache_only"):
+        assert token in patch_text, f"Missing expected W8A8 token {token!r}"
+    assert "cann_compatible" not in patch_text.lower()
+
+
+def test_clean_import_w8a8_contract_probe(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+    import test_clean_import as tci
+
+    class FakeCacheMiss(RuntimeError):
+        pass
+
+    seen_routed_fp8: list[bool] = []
+
+    def fake_compile_offline(*, routed_fp8: bool = False, **_kwargs):
+        seen_routed_fp8.append(routed_fp8)
+        raise FakeCacheMiss("miss")
+
+    fake_compile_offline.__doc__ = "compile_mega_moe_offline(..., routed_fp8: bool = False)"
+
+    class FakeSymmBuffer:
+        def __init__(self, group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+                     num_shared_experts=0, mma_type="fp8xfp4", activation="swiglu", base=None):
+            pass
+
+    def fake_mega_moe(y, l1_weights, l2_weights, sym_buffer, shared_l1_weights=None, shared_l2_weights=None,
+                      cumulative_local_expert_recv_stats=None, recipe=(1, 1, 32), activation="swiglu",
+                      activation_clamp=None, fast_math=True, rms_weight=None, *, rms_eps=None, low_latency=None):
+        pass
+
+    fake_dg = SimpleNamespace(
+        SymmBuffer=FakeSymmBuffer,
+        fp8_fp4_mega_moe=fake_mega_moe,
+        _C=SimpleNamespace(
+            ProjectionCacheMiss=FakeCacheMiss,
+            compile_mega_moe_offline=fake_compile_offline,
+            set_offline_device=lambda **_kw: None,
+            clear_offline_device=lambda: None,
+            set_dry_run=lambda _v: None,
+            set_projection_cache_only=lambda _v: None,
+        ),
+    )
+    tci._check_megamoe_w8a8_contract(fake_dg)
+    assert seen_routed_fp8 == [False, True]

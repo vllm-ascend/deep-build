@@ -1,0 +1,243 @@
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 4c0fe01..883ae1c 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -88,7 +88,7 @@ static auto get_symm_buffer_size_for_mega_moe(
+     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
+     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
+     const std::string& activation, uint32_t num_shared_experts = 0) {
+-    DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
++    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp8xfp8") and activation == "swiglu");
+     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                                          hidden, intermediate_hidden, num_shared_experts);
+     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
+@@ -125,15 +125,16 @@ static auto get_symm_buffer_size_for_mega_moe(
+ }
+ 
+ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
+-                                           uint32_t num_k, uint32_t num_experts_per_rank = 0) {
++                                           uint32_t num_k, uint32_t num_experts_per_rank = 0, bool routed_fp8 = false) {
+     const auto& [weights, weights_sf] = weights_tuple;
+     const bool is_shared = num_experts_per_rank == 0;
+-    DJ_HOST_ASSERT(weights.scalar_type() == (is_shared ? torch::kFloat8_e4m3fn : torch::kInt8) and weights.is_contiguous());
++    const bool is_fp8 = is_shared or routed_fp8;
++    DJ_HOST_ASSERT(weights.scalar_type() == (is_fp8 ? torch::kFloat8_e4m3fn : torch::kInt8) and weights.is_contiguous());
+     DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and weights_sf.is_contiguous());
+     DJ_HOST_ASSERT(weights.device().type() == c10::DeviceType::PrivateUse1 and
+                    weights_sf.device().type() == c10::DeviceType::PrivateUse1);
+-    // Shared weights omit the expert dimension and store unpacked FP8 data
+-    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (is_shared ? 1 : 2)};
++    // Shared and routed FP8 weights store unpacked FP8 data
++    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (is_fp8 ? 1 : 2)};
+     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
+     DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
+     DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
+@@ -204,8 +205,9 @@ static void fp8_fp4_mega_moe(
+     }
+ 
+     // Check transformed weights and scales
+-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank);
+-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank);
++    const bool routed_fp8 = std::get<0>(l1_weights_tuple).scalar_type() == torch::kFloat8_e4m3fn;
++    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, routed_fp8);
++    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, routed_fp8);
+     layout::LinearWeights shared_l1{}, shared_l2{};
+     if (num_shared_experts > 0) {
+         shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
+@@ -228,6 +230,7 @@ static void fp8_fp4_mega_moe(
+         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
+         .rms_eps = rms_eps.value_or(0.0f),
+         .low_latency = low_latency,
++        .routed_fp8 = routed_fp8,
+     });
+ }
+ 
+@@ -236,7 +239,8 @@ static void compile_mega_moe_offline(
+     uint32_t num_topk, uint32_t hidden, uint32_t intermediate_hidden,
+     uint32_t num_shared_experts, bool y_is_fp32, bool has_rms_weight,
+     const std::optional<bool>& low_latency,
+-    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0) {
++    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0,
++    bool routed_fp8 = false) {
+     DJ_HOST_ASSERT(runtime->get_dry_run(), "compile_mega_moe_offline requires dry_run=True");
+     DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
+     const auto workspace = [&]() -> layout::Workspace {
+@@ -265,6 +269,7 @@ static void compile_mega_moe_offline(
+         .rms_weight = has_rms_weight ? reinterpret_cast<void*>(1) : nullptr,
+         .rms_eps = 0.0f,
+         .low_latency = low_latency,
++        .routed_fp8 = routed_fp8,
+     });
+ }
+ 
+@@ -293,7 +298,8 @@ static void register_apis(py::module_& m) {
+           py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"),
+           py::arg("num_shared_experts") = 0, py::arg("y_is_fp32") = false,
+           py::arg("has_rms_weight") = false, py::arg("low_latency") = py::none(),
+-          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0);
++          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0,
++          py::arg("routed_fp8") = false);
+ }
+ 
+ } // namespace deep_gemm::mega_moe
+diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
+index d4db1bb..776288f 100644
+--- a/csrc/jit_kernels/mega_moe.hpp
++++ b/csrc/jit_kernels/mega_moe.hpp
+@@ -20,6 +20,7 @@ struct MegaMoEArgs {
+     void* rms_weight;
+     float rms_eps;
+     std::optional<bool> low_latency;
++    bool routed_fp8 = false;
+ };
+ 
+ static void launch_mega_moe(const MegaMoEArgs& args) {
+@@ -43,7 +44,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
+ #include <deep_gemm/mega_moe.hpp>
+ 
+ static void __instantiate() {{
+-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+ 
+ )",
+@@ -51,9 +52,9 @@ static void __instantiate() {{
+         config.num_topk, config.hidden, config.intermediate_hidden,
+         is_low_latency, workspace.num_max_progress_blocks,
+         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
+-        args.rms_weight != nullptr);
++        args.rms_weight != nullptr, args.routed_fp8);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("mega_moe", code);
++        jit->compile_without_load("mega_moe", code, {}, projection_cache_only);
+         return;
+     }
+     const auto kernel = jit->compile("mega_moe", code);
+diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
+index f9f2847..31639bc 100644
+--- a/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -482,7 +482,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
+ }
+ 
+ // AIC: shared and routed GEMMs
+-template <const auto& kWorkspace, bool kLowLatency>
++template <const auto& kWorkspace, bool kLowLatency, bool kRoutedFP8>
+ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
+                                          const layout::Weights& weights, uint32_t core_idx) {
+     constexpr auto& kConfig = kWorkspace.config;
+@@ -559,7 +559,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+         const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
+ 
+         // Hand L1B over to AIV0 after shared tasks
+-        if (not is_shared and not routed_l1b_initialized) {
++        if (not is_shared and not kRoutedFP8 and not routed_l1b_initialized) {
+             l1_stage_idx = 0;
+             notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
+             routed_l1b_initialized = true;
+@@ -585,15 +585,15 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                 const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
+                 const uint32_t num_chunk_pairs = min(kNumSFPairsPerChunk, num_sf_pairs - sf_pair_idx);
+ 
+-                // Load shared FP8 weights
+-                if (is_shared) {
++                // FP8 routed/shared weights load directly; no FP4 expansion pipeline
++                if (is_shared or kRoutedFP8) {
+                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                     const uint64_t weight_offset = weight_block_idx * BLOCK_N * num_k;
+                     asc_set_gm2l1_loop_size(1, 1);
+                     asc_copy_gm2l1_align(l1b[l1_stage_idx].template ptr<uint8_t>(),
+                                          const_cast<__gm__ uint8_t*>(task_weights.data + weight_offset + k_idx * BLOCK_N),
+                                          1, BLOCK_N * valid_k, 0, 0, false,
+-                                         reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP,
++                                         weight_sf_l2_hint,
+                                          BLOCK_N * BLOCK_K, BLOCK_N * BLOCK_K);
+                 }
+ 
+@@ -613,7 +613,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                                                      is_linear1 ? kNumAICores : num_linear1_n_blocks);
+ 
+                 // Load activations and scales
+-                if (not is_shared)
++                if (not is_shared and not kRoutedFP8)
+                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                 copy_gm_to_l1(l1a[l1_stage_idx],
+                               gm_ptr<float8_e4m3_t, Major::K>(num_k, reinterpret_cast<uintptr_t>(input + k_idx)),
+@@ -637,7 +637,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+ 
+                 // Wait for L1 inputs
+                 wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
+-                if (not is_shared)
++                if (not is_shared and not kRoutedFP8)
+                     wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
+ 
+                 // Double-buffer A and B across K
+@@ -702,7 +702,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                 }
+ 
+                 // Release L1 after the last L0 load
+-                if (not is_shared)
++                if (not is_shared and not kRoutedFP8)
+                     notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
+                 notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                 l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
+@@ -1207,7 +1207,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+ // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
+ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
+           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
+-          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false>
++          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
++          bool kRoutedFP8 = false>
+ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
+                                             layout::SymBuffer sym_buffer,
+@@ -1238,7 +1239,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+ 
+     // AIC clears controls while AIV finishes vector computation and output stores.
+     if ASCEND_IS_AIC {
+-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx);
++        aic_gemm_pipeline<kWorkspace, kLowLatency, kRoutedFP8>(buffer, num_tokens, rank_idx, weights, core_idx);
+         return;
+     }
+ 
+@@ -1277,7 +1278,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+         asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
+         notify_intra_block<PIPE_S, 0>(kMetadataFull);
+ 
+-        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
++        if constexpr (not kRoutedFP8)
++            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+         if constexpr (kLowLatency) {
+             if constexpr (not kRMSNorm)
+                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
+diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
+index e437f67..594c6e9 100644
+--- a/deep_gemm/mega/inference.py
++++ b/deep_gemm/mega/inference.py
+@@ -29,7 +29,7 @@ class SymmBuffer:
+                  mma_type: str = 'fp8xfp4',
+                  activation: str = 'swiglu',
+                  base: 'SymmBuffer | None' = None):
+-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
++        assert mma_type in ('fp8xfp4', 'fp8xfp8'), f'Unsupported MegaMoE MMA type: {mma_type}'
+         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+         self.group = group
+         self.num_experts = num_experts
+@@ -135,7 +135,7 @@ def transform_weights_for_mega_moe(
+     l2_weights: tuple[torch.Tensor, torch.Tensor],
+     activation: str = 'swiglu'
+ ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+-    """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
++    """Transform routed FP4/FP8 or shared FP8 (weight, scale) pairs."""
+     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
+     assert len(l1_weights) == len(l2_weights) == 2
+@@ -179,6 +179,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
+     """
+     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
++    expected_dtype = torch.float8_e4m3fn if sym_buffer.mma_type == 'fp8xfp8' else torch.int8
++    assert l1_weights[0].dtype == l2_weights[0].dtype == expected_dtype
+     _C.fp8_fp4_mega_moe(
+         y,
+         l1_weights, l2_weights,
