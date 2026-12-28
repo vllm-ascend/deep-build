@@ -2,6 +2,7 @@
 """Verify clean installation of external deep-series wheels in a CPU-only container."""
 
 import argparse
+import inspect
 import os
 import sys
 import tempfile
@@ -63,6 +64,49 @@ def _check_deep_gemm_nonexistent_cache_dir(torch, deep_gemm) -> None:
                 os.environ["DG_JIT_CACHE_DIR"] = prev_cache_dir
 
 
+def _check_megamoe_w8a8_contract(deep_gemm) -> None:
+    """Verify native W8A8 MegaMoE bindings and pure-CPU cache-miss handling."""
+    assert "mma_type" in inspect.signature(deep_gemm.SymmBuffer).parameters
+    assert "cann_compatible" not in inspect.signature(deep_gemm.fp8_fp4_mega_moe).parameters
+    assert "routed_fp8" in (deep_gemm._C.compile_mega_moe_offline.__doc__ or "")
+    with tempfile.TemporaryDirectory(prefix="dg-megamoe-probe-") as tmp:
+        prev_cache_dir = os.environ.get("DG_JIT_CACHE_DIR")
+        os.environ["DG_JIT_CACHE_DIR"] = str(Path(tmp) / "empty_cache")
+        try:
+            deep_gemm._C.set_offline_device(
+                soc_name="Ascend950DT_9582",
+                npu_arch=3510,
+                num_aicore_cores=32,
+                num_vec_cores=64,
+            )
+            deep_gemm._C.set_dry_run(True)
+            deep_gemm._C.set_projection_cache_only(True)
+            for routed_fp8 in (False, True):
+                try:
+                    deep_gemm._C.compile_mega_moe_offline(
+                        num_ranks=8,
+                        num_experts=256,
+                        num_max_tokens_per_rank=16,
+                        num_topk=8,
+                        hidden=6144,
+                        intermediate_hidden=2048,
+                        routed_fp8=routed_fp8,
+                    )
+                except deep_gemm._C.ProjectionCacheMiss:
+                    pass
+                else:
+                    raise AssertionError(f"Expected ProjectionCacheMiss for routed_fp8={routed_fp8}")
+        finally:
+            deep_gemm._C.set_projection_cache_only(False)
+            deep_gemm._C.set_dry_run(False)
+            deep_gemm._C.clear_offline_device()
+            if prev_cache_dir is None:
+                os.environ.pop("DG_JIT_CACHE_DIR", None)
+            else:
+                os.environ["DG_JIT_CACHE_DIR"] = prev_cache_dir
+    print("[OK] Native W8A8 MegaMoE contract and W4A8/W8A8 cache-miss handling verified")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -95,6 +139,7 @@ def main() -> int:
         assert hasattr(deep_gemm._C, "set_offline_device")
         print(f"[OK] deep_gemm={deep_gemm.__version__} ({deep_gemm.__file__})")
         _check_deep_gemm_nonexistent_cache_dir(torch, deep_gemm)
+        _check_megamoe_w8a8_contract(deep_gemm)
 
     if "deep-select-ascend" in selected:
         import deep_select
