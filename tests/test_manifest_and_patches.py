@@ -40,6 +40,11 @@ def test_manifest_schema_and_commits():
     for name, spec in pkgs.items():
         assert HEX40_RE.match(spec["commit"]), f"{name}: commit must be a 40-char SHA"
         assert spec["base_version"], f"{name}: missing base_version"
+        pkg_patch_rev = spec.get("patch_rev", "")
+        if pkg_patch_rev:
+            assert re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", pkg_patch_rev), (
+                f"{name}: patch_rev {pkg_patch_rev!r} must be alphanumeric starting with a letter"
+            )
         for patch_name in spec.get("patches", []):
             patch_path = REPO_ROOT / "patches" / patch_name
             assert patch_path.is_file(), f"{name}: missing patch file {patch_path}"
@@ -121,8 +126,10 @@ def test_manifest_cann_suffix_and_cache_version():
     assert cache_version(manifest) == f"26.12.0+{cache_patch_dot}cann9.3.0.20261203200000.tl0115"
 
     for name, spec in manifest["packages"].items():
+        pkg_rev = effective_patch_rev(manifest, spec)
+        pkg_patch_dot = f".{pkg_rev}" if pkg_rev else ""
         version = package_version(manifest, spec["base_version"], spec["commit"], spec=spec)
-        assert version == f"{spec['base_version']}+g{spec['commit'][:7]}{patch_dot}.cann9.3.0.20261203200000", (
+        assert version == f"{spec['base_version']}+g{spec['commit'][:7]}{pkg_patch_dot}.cann9.3.0.20261203200000", (
             f"{name}: unexpected version {version}"
         )
 
@@ -249,6 +256,17 @@ def test_deepep_source_patch_order(monkeypatch):
     patches = manifest["packages"]["deep-ep-ascend"]["patches"]
     assert SOURCE_PATCHES == tuple(name for name in patches if name.endswith(".patch"))
     assert SOURCE_PATCHES.index("deepep_cpu_offload.patch") < SOURCE_PATCHES.index("deepep_direct_clos_eid.patch")
+
+    patch_text = (REPO_ROOT / "patches" / "deepep_cpu_offload.patch").read_text(encoding="utf-8")
+    for token in (
+        "_MFD_HUGE_1GB",
+        "_MFD_HUGE_2MB",
+        "_interleave_mempolicy",
+        "fallocate",
+        "DEEP_EP_ENGRAM_DISABLE_HUGE1G",
+        "host_table->nbytes()) >= num_rdma_storage_bytes * num_ranks",
+    ):
+        assert token in patch_text, f"deepep_cpu_offload.patch missing {token!r}"
 
 
 def test_flashmla_36core_patch_registered_and_dynamic_num_sm(monkeypatch):

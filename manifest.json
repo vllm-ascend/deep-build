@@ -65,6 +65,7 @@
     "deep-ep-ascend": {
       "import_name": "deep_ep",
       "base_version": "1.1.0",
+      "patch_rev": "p5",
       "repo": "https://github.com/deepseek-ai/DeepEP-Ascend.git",
       "commit": "a161447ba0baa06731397443d419166f88d31e97",
       "submodules": ["third-party/deep_jit"],

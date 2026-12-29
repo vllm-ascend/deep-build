@@ -1,5 +1,5 @@
 diff --git a/csrc/buffers/engram.hpp b/csrc/buffers/engram.hpp
-index 3de2f67..f71e3ab 100644
+index 3de2f67..09c2f4e 100644
 --- a/csrc/buffers/engram.hpp
 +++ b/csrc/buffers/engram.hpp
 @@ -1,5 +1,6 @@
@@ -36,7 +36,7 @@ index 3de2f67..f71e3ab 100644
 +        if (host_table) {
 +            EP_HOST_ASSERT(context->hcomm_context->num_scaleup_ranks == num_ranks);
 +            EP_HOST_ASSERT(host_table->is_cpu() and host_table->is_contiguous());
-+            EP_HOST_ASSERT(host_table->nbytes() / num_ranks == num_rdma_storage_bytes);
++            EP_HOST_ASSERT(static_cast<int64_t>(host_table->nbytes()) >= num_rdma_storage_bytes * num_ranks);
 +            context->num_rdma_storage_bytes = num_rdma_storage_bytes;
 +            context->use_cpu_rdma_storage = true;
 +        }
@@ -180,33 +180,335 @@ index 5491f41..18cdc6e 100644
            py::arg("num_ranks"), py::arg("num_scaleup_ranks"),
            py::arg("num_scaleup_jetties") = 64, py::arg("num_scaleout_jetties") = 0,
 diff --git a/deep_ep/buffers/engram.py b/deep_ep/buffers/engram.py
-index fefa75d..a50e949 100644
+index fefa75d..af79be8 100644
 --- a/deep_ep/buffers/engram.py
 +++ b/deep_ep/buffers/engram.py
-@@ -1,4 +1,7 @@
+@@ -1,4 +1,11 @@
++import contextlib
++import ctypes
  import functools
++import logging
 +import mmap
++import os
++import platform
 +import tempfile
-+from contextlib import nullcontext
  from typing import Callable, List, Optional, Tuple
  
  import torch
-@@ -24,13 +27,28 @@ def _accept_legacy_storage_size(init):
+@@ -11,6 +18,197 @@ from .base import BufferBase
+ from .. import comm
+ from ..utils.math import align
+ 
++_LOGGER = logging.getLogger(__name__)
++
++_HUGE_1G = 1 << 30
++_HUGE_2M = 2 << 20
++_PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
++_MAP_SHARED = mmap.MAP_SHARED
++_MAP_PRIVATE = mmap.MAP_PRIVATE
++_MAP_ANONYMOUS = mmap.MAP_ANONYMOUS
++_MAP_FIXED = 0x10
++_MAP_POPULATE = 0x08000
++_MADV_HUGEPAGE = getattr(mmap, 'MADV_HUGEPAGE', 14)
++_MADV_POPULATE_WRITE = 23
++_MFD_CLOEXEC = getattr(os, 'MFD_CLOEXEC', 0x0001)
++_MFD_HUGETLB = getattr(os, 'MFD_HUGETLB', 0x0004)
++_MFD_HUGE_2MB = getattr(os, 'MFD_HUGE_2MB', 21 << 26)
++_MFD_HUGE_1GB = getattr(os, 'MFD_HUGE_1GB', 30 << 26)
++_MMAP_FAILED = ctypes.c_void_p(-1).value
++_MPOL_DEFAULT = 0
++_MPOL_INTERLEAVE = 3
++_MPOL_F_MEMS_ALLOWED = 1 << 2
++_MAX_NUMA_NODES = 1024
++# (SYS_mbind, SYS_get_mempolicy, SYS_set_mempolicy)
++_SYS_MEMPOLICY_BY_ARCH = {
++    'x86_64': (237, 239, 238),
++    'AMD64': (237, 239, 238),
++    'aarch64': (235, 236, 237),
++    'arm64': (235, 236, 237),
++}
++
++
++@functools.lru_cache(maxsize=1)
++def _libc():
++    lib = ctypes.CDLL(None, use_errno=True)
++    lib.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
++    lib.mmap.restype = ctypes.c_void_p
++    lib.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
++    lib.munmap.restype = ctypes.c_int
++    lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
++    lib.madvise.restype = ctypes.c_int
++    lib.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
++    lib.fallocate.restype = ctypes.c_int
++    lib.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
++    lib.memset.restype = ctypes.c_void_p
++    lib.syscall.restype = ctypes.c_long
++    return lib
++
++
++@contextlib.contextmanager
++def _interleave_mempolicy():
++    """Temporarily switch process NUMA policy to MPOL_INTERLEAVE across allowed nodes.
++
++    Prevents single-node MPOL_BIND from silently under-faulting balanced
++    1 GiB / 2 MiB hugepage pools before aclrtHostRegisterV2.
++    """
++    syscalls = _SYS_MEMPOLICY_BY_ARCH.get(platform.machine())
++    if syscalls is None:
++        yield
++        return
++    _, sys_get, sys_set = syscalls
++    lib = _libc()
++    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
++    nwords = _MAX_NUMA_NODES // word_bits
++    mask_t = ctypes.c_ulong * nwords
++    orig_mode = ctypes.c_int(0)
++    orig_mask = mask_t()
++    allowed_mask = mask_t()
++    switched = False
++    try:
++        rc_orig = lib.syscall(
++            ctypes.c_long(sys_get),
++            ctypes.byref(orig_mode),
++            ctypes.byref(orig_mask),
++            ctypes.c_ulong(_MAX_NUMA_NODES),
++            ctypes.c_void_p(0),
++            ctypes.c_ulong(0),
++        )
++        rc_allow = lib.syscall(
++            ctypes.c_long(sys_get),
++            ctypes.c_void_p(0),
++            ctypes.byref(allowed_mask),
++            ctypes.c_ulong(_MAX_NUMA_NODES),
++            ctypes.c_void_p(0),
++            ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED),
++        )
++        if rc_orig == 0 and rc_allow == 0 and any(allowed_mask):
++            rc_set = lib.syscall(
++                ctypes.c_long(sys_set),
++                ctypes.c_int(_MPOL_INTERLEAVE),
++                ctypes.byref(allowed_mask),
++                ctypes.c_ulong(_MAX_NUMA_NODES),
++            )
++            switched = rc_set == 0
++    except OSError:
++        switched = False
++    try:
++        yield
++    finally:
++        if switched:
++            if orig_mode.value == _MPOL_DEFAULT:
++                lib.syscall(ctypes.c_long(sys_set), ctypes.c_int(_MPOL_DEFAULT), ctypes.c_void_p(0), ctypes.c_ulong(0))
++            else:
++                lib.syscall(
++                    ctypes.c_long(sys_set),
++                    ctypes.c_int(orig_mode.value),
++                    ctypes.byref(orig_mask),
++                    ctypes.c_ulong(_MAX_NUMA_NODES),
++                )
++
++
++def _mmap_aligned(fd: int, size: int, alignment: int, *, hugepage_advise: bool = False) -> int:
++    """Map ``fd`` at an ``alignment``-aligned virtual address and trim slack VMAs."""
++    lib = _libc()
++    raw_size = size + alignment
++    raw = lib.mmap(None, raw_size, 0, _MAP_PRIVATE | _MAP_ANONYMOUS, -1, 0)
++    if raw in (None, _MMAP_FAILED):
++        err = ctypes.get_errno()
++        raise OSError(err, f'anonymous mmap reserve failed size={raw_size}: {os.strerror(err)}')
++    aligned = (raw + alignment - 1) & ~(alignment - 1)
++    ptr = lib.mmap(ctypes.c_void_p(aligned), size, _PROT_RW, _MAP_SHARED | _MAP_FIXED, fd, 0)
++    if ptr != aligned:
++        err = ctypes.get_errno()
++        lib.munmap(ctypes.c_void_p(raw), raw_size)
++        raise OSError(err, f'MAP_FIXED mmap failed size={size}: {os.strerror(err)}')
++    if aligned > raw:
++        lib.munmap(ctypes.c_void_p(raw), aligned - raw)
++    tail = aligned + size
++    raw_end = raw + raw_size
++    if tail < raw_end:
++        lib.munmap(ctypes.c_void_p(tail), raw_end - tail)
++    if hugepage_advise:
++        lib.madvise(ctypes.c_void_p(aligned), size, _MADV_HUGEPAGE)
++    return int(aligned)
++
++
++def _populate_mapping(ptr: int, size: int) -> None:
++    """Populate backing pages once on the owner to avoid multi-rank fault storms."""
++    lib = _libc()
++    if lib.madvise(ctypes.c_void_p(ptr), size, _MADV_POPULATE_WRITE) == 0:
++        return
++    # Linux < 5.14 lacks MADV_POPULATE_WRITE: zero-touch every page in C.
++    lib.memset(ctypes.c_void_p(ptr), 0, size)
++
++
++def _try_create_hugetlb_memfd(name: str, huge_flag: int, aligned_size: int) -> Optional[Tuple[int, int]]:
++    """Create, synchronously reserve via fallocate, and populate a HugeTLB memfd."""
++    lib = _libc()
++    fd = -1
++    try:
++        fd = os.memfd_create(name, _MFD_CLOEXEC | _MFD_HUGETLB | huge_flag)
++        if lib.fallocate(fd, 0, 0, aligned_size) != 0:
++            os.close(fd)
++            return None
++        ptr = lib.mmap(None, aligned_size, _PROT_RW, _MAP_SHARED | _MAP_POPULATE, fd, 0)
++        if ptr in (None, _MMAP_FAILED):
++            os.close(fd)
++            return None
++        return fd, int(ptr)
++    except OSError:
++        if fd >= 0:
++            with contextlib.suppress(OSError):
++                os.close(fd)
++        return None
++
++
++class _MappedHostTable:
++    """Owns the shared host mapping behind a CPU EngramBuffer until destroy()."""
++
++    def __init__(self, tensor: torch.Tensor, backing: str, *, buf=None, ptr: int = 0, size: int = 0,
++                 shm_mapping: Optional[mmap.mmap] = None):
++        self.tensor = tensor
++        self.backing = backing
++        self._buf = buf
++        self._ptr = ptr
++        self._size = size
++        self._shm_mapping = shm_mapping
++        self._closed = False
++
++    def close(self) -> None:
++        if self._closed:
++            return
++        self._closed = True
++        self.tensor = None
++        self._buf = None
++        if self._ptr:
++            _libc().munmap(ctypes.c_void_p(self._ptr), self._size)
++            self._ptr = 0
++            self._size = 0
++        if self._shm_mapping is not None:
++            self._shm_mapping.close()
++            self._shm_mapping = None
++
+ 
+ def _accept_legacy_storage_size(init):
+     @functools.wraps(init)
+@@ -24,13 +222,128 @@ def _accept_legacy_storage_size(init):
      return wrapper
  
  
-+def _shared_table(group, size):
-+    # One private file per buffer. All ranks keep their mappings after unlink.
++def _shared_table(group, size: int, *, allow_huge1g: bool = True) -> _MappedHostTable:
++    """Allocate one node-local shared CPU table with hugepage fallback chain.
++
++    Order: 1 GiB HugeTLB -> 2 MiB HugeTLB -> 2 MiB THP memfd -> /dev/shm.
++    Only rank 0 reserves and populates backing pages (under MPOL_INTERLEAVE),
++    preventing multi-rank compaction lock contention and silent 4 KiB fallback.
++    """
 +    owner = group.rank() == 0
-+    with tempfile.NamedTemporaryFile(dir='/dev/shm', prefix='engram-') if owner else nullcontext() as f:
++    src_rank = dist.get_global_rank(group, 0)
++    fd = -1
++    shm_file = None
++    ptr = 0
++    mapped_size = 0
++    shm_mapping = None
++    backing = ''
++    result: Optional[_MappedHostTable] = None
++    try:
 +        if owner:
-+            f.truncate(size)
-+        name = [f.name if owner else None]
-+        dist.broadcast_object_list(name, src=dist.get_global_rank(group, 0), group=group)
-+        with open(name[0], 'r+b') as table:
-+            mapping = mmap.mmap(table.fileno(), size, flags=mmap.MAP_SHARED)
++            payload = None
++            try:
++                if hasattr(os, 'memfd_create'):
++                    with _interleave_mempolicy():
++                        if allow_huge1g and size >= _HUGE_1G:
++                            sz_1g = align(size, _HUGE_1G)
++                            res = _try_create_hugetlb_memfd('engram-1g-', _MFD_HUGE_1GB, sz_1g)
++                            if res is not None:
++                                fd, ptr = res
++                                mapped_size = sz_1g
++                                backing = 'huge1g'
++                        if not backing and size >= _HUGE_2M:
++                            sz_2m = align(size, _HUGE_2M)
++                            res = _try_create_hugetlb_memfd('engram-2m-', _MFD_HUGE_2MB, sz_2m)
++                            if res is not None:
++                                fd, ptr = res
++                                mapped_size = sz_2m
++                                backing = 'huge2m'
++                        if not backing:
++                            sz_thp = align(size, _HUGE_2M if size >= _HUGE_2M else mmap.PAGESIZE)
++                            try:
++                                fd = os.memfd_create('engram-thp-', _MFD_CLOEXEC)
++                                os.ftruncate(fd, sz_thp)
++                                ptr = _mmap_aligned(fd, sz_thp, _HUGE_2M, hugepage_advise=True)
++                                _populate_mapping(ptr, sz_thp)
++                                mapped_size = sz_thp
++                                backing = 'thp2m'
++                            except OSError:
++                                if ptr:
++                                    _libc().munmap(ctypes.c_void_p(ptr), sz_thp)
++                                    ptr = 0
++                                if fd >= 0:
++                                    with contextlib.suppress(OSError):
++                                        os.close(fd)
++                                    fd = -1
++                if backing:
++                    payload = [backing, mapped_size, f'/proc/{os.getpid()}/fd/{fd}']
++                else:
++                    shm_file = tempfile.NamedTemporaryFile(dir='/dev/shm', prefix='engram-')
++                    shm_file.truncate(size)
++                    backing = 'shm'
++                    mapped_size = size
++                    payload = [backing, mapped_size, shm_file.name]
++            except BaseException as exc:
++                payload = ['error', 0, f'{type(exc).__name__}: {exc}']
++        else:
++            payload = [None, 0, None]
++
++        dist.broadcast_object_list(payload, src=src_rank, group=group)
++        backing, mapped_size, path = payload
++        if backing == 'error' or not path:
++            raise RuntimeError(f'Engram shared CPU table allocation failed: {path}')
++
++        if backing == 'shm':
++            with open(path, 'r+b') as table:
++                shm_mapping = mmap.mmap(table.fileno(), mapped_size, flags=_MAP_SHARED)
++            tensor = torch.frombuffer(shm_mapping, dtype=torch.uint8)
++            result = _MappedHostTable(tensor, backing, shm_mapping=shm_mapping)
++            shm_mapping = None
++        else:
++            if not owner:
++                fd = os.open(path, os.O_RDWR)
++                if backing in ('huge1g', 'huge2m'):
++                    raw_ptr = _libc().mmap(None, mapped_size, _PROT_RW, _MAP_SHARED, fd, 0)
++                    if raw_ptr in (None, _MMAP_FAILED):
++                        err = ctypes.get_errno()
++                        raise OSError(err, f'peer {backing} mmap failed size={mapped_size}: {os.strerror(err)}')
++                    ptr = int(raw_ptr)
++                else:
++                    ptr = _mmap_aligned(fd, mapped_size, _HUGE_2M, hugepage_advise=True)
++            buf = (ctypes.c_uint8 * mapped_size).from_address(ptr)
++            tensor = torch.frombuffer(buf, dtype=torch.uint8)
++            result = _MappedHostTable(tensor, backing, buf=buf, ptr=ptr, size=mapped_size)
++            ptr = 0
++
 +        dist.barrier(group)
-+        return torch.frombuffer(mapping, dtype=torch.uint8)
++        if owner:
++            _LOGGER.info('Engram shared CPU table ready: backing=%s bytes=%d (requested=%d)',
++                         backing, mapped_size, size)
++        return result
++    except BaseException:
++        if result is not None:
++            result.close()
++        if ptr and mapped_size:
++            _libc().munmap(ctypes.c_void_p(ptr), mapped_size)
++        if shm_mapping is not None:
++            shm_mapping.close()
++        raise
++    finally:
++        if fd >= 0:
++            with contextlib.suppress(OSError):
++                os.close(fd)
++        if shm_file is not None:
++            shm_file.close()
 +
 +
  class EngramBuffer(BufferBase):
@@ -221,22 +523,23 @@ index fefa75d..a50e949 100644
      barrier = comm.barrier
      get_comm_stream = comm.get_comm_stream
      get_physical_domain_size = comm.get_physical_domain_size
-@@ -55,12 +73,9 @@ class EngramBuffer(BufferBase):
+@@ -55,12 +368,10 @@ class EngramBuffer(BufferBase):
          ``num_rdma_storage_size`` is accepted as a legacy keyword alias for
          ``num_rdma_storage_bytes``.
  
 -        Both regions live on NPU in one HCCL allocation. CPU storage and explicit
 -        QP configuration are unsupported; use ``get_theoretical_config()`` to
 -        obtain the backend defaults. Hybrid mode is a compatibility preference.
-+        Receive buffers and scale factors stay on NPU. CPU storage requires
-+        one scale-up domain sharing /dev/shm and contiguous CPU input shards.
++        Receive buffers and scale factors stay on NPU. CPU storage uses one
++        node-local shared table (1 GiB HugeTLB -> 2 MiB HugeTLB -> 2 MiB THP
++        memfd -> /dev/shm fallback) and contiguous CPU input shards.
          """
 -        if use_cpu_rdma_storage:
 -            raise NotImplementedError('CPU Engram storage is not implemented on Ascend')
          if sl_idx is not None or num_allocated_qps != 0 or qp_depth != 0 or restrict_rd_atomic:
              raise NotImplementedError('RDMA service levels and QP configuration are not implemented on Ascend')
          alignment = _C.get_num_allocation_alignment()
-@@ -72,15 +87,16 @@ class EngramBuffer(BufferBase):
+@@ -72,27 +383,51 @@ class EngramBuffer(BufferBase):
          self.num_ranks = group.size()
          self.num_gpu_bytes = num_gpu_bytes
          self.num_rdma_storage_bytes = num_rdma_storage_bytes
@@ -244,17 +547,63 @@ index fefa75d..a50e949 100644
 +        self.use_cpu_rdma_storage = use_cpu_rdma_storage
          self.allow_hybrid_mode = allow_hybrid_mode
          self.num_allocated_qps = 0
++        self._host_table: Optional[_MappedHostTable] = None
  
          super().__init__(explicitly_destroy)
-+        table = _shared_table(group, num_rdma_storage_bytes * self.num_ranks) if use_cpu_rdma_storage else None
-         self.runtime = _C.EngramBuffer(
-             self.rank_idx, self.num_ranks, group,
-             num_gpu_bytes, num_rdma_storage_bytes, use_huge1g_page,
+-        self.runtime = _C.EngramBuffer(
+-            self.rank_idx, self.num_ranks, group,
+-            num_gpu_bytes, num_rdma_storage_bytes, use_huge1g_page,
 -            num_gpu_timeout_secs, explicitly_destroy)
-+            num_gpu_timeout_secs, explicitly_destroy, table)
-         self.context = self.runtime.context
-         self.num_scaleout_ranks, self.num_scaleup_ranks = self.get_logical_domain_size()
-         self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
+-        self.context = self.runtime.context
+-        self.num_scaleout_ranks, self.num_scaleup_ranks = self.get_logical_domain_size()
+-        self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
+-        self.scaleup_rank_idx = self.rank_idx % self.num_scaleup_ranks
+-        self.num_rdma_ranks, self.num_nvlink_ranks = self.get_physical_domain_size()
+-        torch.npu.synchronize()
+-        dist.barrier(group)
+-        torch.npu.synchronize()
++        allow_huge1g = use_huge1g_page and os.environ.get('DEEP_EP_ENGRAM_DISABLE_HUGE1G', '0') != '1'
++        if use_cpu_rdma_storage:
++            self._host_table = _shared_table(group, num_rdma_storage_bytes * self.num_ranks, allow_huge1g=allow_huge1g)
++        try:
++            self.runtime = _C.EngramBuffer(
++                self.rank_idx, self.num_ranks, group,
++                num_gpu_bytes, num_rdma_storage_bytes, use_huge1g_page,
++                num_gpu_timeout_secs, explicitly_destroy,
++                self._host_table.tensor if self._host_table is not None else None)
++            self.context = self.runtime.context
++            self.num_scaleout_ranks, self.num_scaleup_ranks = self.get_logical_domain_size()
++            self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
++            self.scaleup_rank_idx = self.rank_idx % self.num_scaleup_ranks
++            self.num_rdma_ranks, self.num_nvlink_ranks = self.get_physical_domain_size()
++            torch.npu.synchronize()
++            dist.barrier(group)
++            torch.npu.synchronize()
++        except BaseException:
++            self.runtime = None
++            self.context = None
++            self._close_host_table()
++            raise
++
++    def _close_host_table(self) -> None:
++        if self._host_table is not None:
++            self._host_table.close()
++            self._host_table = None
++
++    def __del__(self) -> None:
++        # Drop C++ runtime first so aclrtHostUnregister runs before munmap.
++        self.runtime = None
++        self.context = None
++        if getattr(self, '_host_table', None) is not None:
++            self._close_host_table()
+ 
+     def destroy(self) -> None:
+         super().destroy()
+         self.context = None
++        self._close_host_table()
+ 
+     @staticmethod
+     def get_storage_size_hint(group: dist.ProcessGroup,
 diff --git a/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp b/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
 index 07fab17..bd2e068 100644
 --- a/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
