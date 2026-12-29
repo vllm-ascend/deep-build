@@ -1,9 +1,9 @@
 diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
-index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c4ecefaff 100644
+index 4c0fe01..a579dbd 100644
 --- a/csrc/apis/mega_moe.hpp
 +++ b/csrc/apis/mega_moe.hpp
 @@ -27,10 +27,17 @@ namespace py = pybind11;
-
+ 
  static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                         uint32_t num_max_tokens_per_rank, uint32_t num_topk,
 -                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts) {
@@ -28,14 +28,14 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
 -                              num_topk, hidden, intermediate_hidden}};
 +                              num_topk, hidden, intermediate_hidden, load_balance}};
  }
-
+ 
  // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
 @@ -48,8 +55,10 @@ struct SymmBuffer {
      torch::Tensor buffer;
      torch::Tensor buffer_offsets;
      std::vector<int64_t> buffer_ptrs;
 +    const bool load_balance;
-
+ 
 -    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
 +    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
 +               bool load_balance): load_balance(load_balance) {
@@ -44,7 +44,7 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
          int32_t device_idx;
 @@ -65,6 +74,7 @@ struct SymmBuffer {
      }
-
+ 
      layout::Workspace get_workspace(layout::Config config) {
 +        DJ_HOST_ASSERT(config.load_balance == load_balance, "Symmetric buffer views must use the base load_balance setting");
          const layout::Workspace workspace{config, num_max_progress_blocks};
@@ -66,7 +66,7 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
 @@ -140,6 +150,21 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
      return {static_cast<const uint8_t*>(weights.data_ptr()), static_cast<const int16_t*>(weights_sf.data_ptr())};
  }
-
+ 
 +static torch::Tensor get_mega_moe_balance_metrics(
 +    SymmBuffer& handle, uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank,
 +    uint32_t num_topk, uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts = 0) {
@@ -85,17 +85,18 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
  static void fp8_fp4_mega_moe(
      const torch::Tensor& y,
      const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
-@@ -158,7 +183,8 @@ static void fp8_fp4_mega_moe(
+@@ -158,7 +183,9 @@ static void fp8_fp4_mega_moe(
      const bool& fast_math,
      const std::optional<torch::Tensor>& rms_weight,
      const std::optional<float>& rms_eps,
 -    const std::optional<bool>& low_latency
 +    const std::optional<bool>& low_latency,
-+    const std::optional<torch::Tensor>& timer
++    const std::optional<torch::Tensor>& timer,
++    const std::optional<bool>& load_balance
  ) {
      // Config checks
      const auto [rm, rn, rk] = recipe;
-@@ -169,7 +195,8 @@ static void fp8_fp4_mega_moe(
+@@ -169,7 +196,8 @@ static void fp8_fp4_mega_moe(
      const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
      // Use the registered layout dimensions, then validate tensors against them
      const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
@@ -105,7 +106,7 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
      const auto& sym_buffer = handle.buffer;
      DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
      DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
-@@ -216,6 +243,18 @@ static void fp8_fp4_mega_moe(
+@@ -216,6 +244,18 @@ static void fp8_fp4_mega_moe(
      // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
      const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
      DJ_HOST_ASSERT(activation_clamp >= 0);
@@ -124,15 +125,16 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
      launch_mega_moe({
          .workspace = workspace,
          .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
-@@ -228,6 +267,7 @@ static void fp8_fp4_mega_moe(
+@@ -228,6 +268,8 @@ static void fp8_fp4_mega_moe(
          .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
          .rms_eps = rms_eps.value_or(0.0f),
          .low_latency = low_latency,
 +        .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
++        .load_balance = load_balance,
      });
  }
-
-@@ -236,17 +276,17 @@ static void compile_mega_moe_offline(
+ 
+@@ -236,17 +278,17 @@ static void compile_mega_moe_offline(
      uint32_t num_topk, uint32_t hidden, uint32_t intermediate_hidden,
      uint32_t num_shared_experts, bool y_is_fp32, bool has_rms_weight,
      const std::optional<bool>& low_latency,
@@ -153,7 +155,7 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
              return layout::Workspace{raw_ws.config, base_ws.num_max_progress_blocks};
          }
          return raw_ws;
-@@ -271,14 +311,19 @@ static void compile_mega_moe_offline(
+@@ -271,14 +313,19 @@ static void compile_mega_moe_offline(
  static void register_apis(py::module_& m) {
      m.attr("_mega_moe_block_n") = layout::BLOCK_N;
      py::class_<SymmBuffer>(m, "SymmBuffer")
@@ -176,13 +178,13 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
      m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
            py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
            py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
-@@ -287,13 +332,14 @@ static void register_apis(py::module_& m) {
+@@ -287,13 +334,14 @@ static void register_apis(py::module_& m) {
            py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
            py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
            py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
 -          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
 +          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-+          py::arg("timer") = py::none());
++          py::arg("timer") = py::none(), py::arg("load_balance") = py::none());
      m.def("compile_mega_moe_offline", &compile_mega_moe_offline,
            py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"),
            py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"),
@@ -191,74 +193,104 @@ index 4c0fe01643f05fab262f1873fd97cf4546d60b89..29548d0c4a085c0fe8601d4783c2ad0c
 -          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0);
 +          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0, py::arg("load_balance") = false);
  }
-
+ 
  } // namespace deep_gemm::mega_moe
 diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
-index d4db1bb91adea887690b97418660a9f9e24ccdc6..e2179a96bd78e0758f9bf9fbceb07ea9c34b53bb 100644
+index d4db1bb..fc1610e 100644
 --- a/csrc/jit_kernels/mega_moe.hpp
 +++ b/csrc/jit_kernels/mega_moe.hpp
-@@ -3,6 +3,7 @@
+@@ -1,8 +1,12 @@
+ #pragma once
+ 
++#include <cstdlib>
++#include <string_view>
++
  #include <torch/types.h>
-
+ 
  #include <deep_gemm/layout/mega_moe.hpp>
 +#include <deep_gemm/mega_moe_timer_def.hpp>
-
+ 
  #include "../jit/jit.hpp"
-
-@@ -20,6 +21,8 @@ struct MegaMoEArgs {
+ 
+@@ -20,11 +24,22 @@ struct MegaMoEArgs {
      void* rms_weight;
      float rms_eps;
      std::optional<bool> low_latency;
 +    // Optional CANN-layout-compatible timer region; nullptr selects the no-timer specialization.
 +    int64_t* timer = nullptr;
++    // Optional per-call override; false bypasses load balancing on a load_balance=True workspace.
++    std::optional<bool> load_balance = std::nullopt;
  };
-
+ 
  static void launch_mega_moe(const MegaMoEArgs& args) {
-@@ -43,7 +46,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
+     const auto& workspace = args.workspace;
+     const auto& config = workspace.config;
++    const bool run_balance = args.load_balance.value_or(config.load_balance);
++    DJ_HOST_ASSERT(not run_balance or config.load_balance,
++                   "load_balance=True requires a SymmBuffer allocated with load_balance=True");
++    const bool balance_debug = run_balance and []() {
++        const char* env = std::getenv("DG_MEGA_MOE_BALANCE_DEBUG");
++        return env != nullptr and std::string_view(env) == "1";
++    }();
+     const auto num_local_experts = config.num_experts / config.num_ranks;
+     bool is_low_latency = false;
+     if (args.low_latency.has_value()) {
+@@ -43,7 +58,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
  #include <deep_gemm/mega_moe.hpp>
-
+ 
  static void __instantiate() {{
 -    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 +    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<
-+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
  }}
-
+ 
  )",
-@@ -51,7 +55,7 @@ static void __instantiate() {{
+@@ -51,7 +67,7 @@ static void __instantiate() {{
          config.num_topk, config.hidden, config.intermediate_hidden,
          is_low_latency, workspace.num_max_progress_blocks,
          args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
 -        args.rms_weight != nullptr);
-+        args.rms_weight != nullptr, config.load_balance, args.timer != nullptr);
++        args.rms_weight != nullptr, config.load_balance, args.timer != nullptr, run_balance, balance_debug);
      if (runtime->get_dry_run()) {
          jit->compile_without_load("mega_moe", code);
          return;
-@@ -61,7 +65,7 @@ static void __instantiate() {{
+@@ -61,7 +77,7 @@ static void __instantiate() {{
      const auto stream = get_current_npu_stream();
      jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                  args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
 -                args.sym_buffer, args.rms_weight, args.rms_eps);
 +                args.sym_buffer, args.rms_weight, args.rms_eps, args.timer);
  }
-
+ 
  } // namespace deep_gemm
 diff --git a/deep_gemm/include/deep_gemm/comm/mega_moe.hpp b/deep_gemm/include/deep_gemm/comm/mega_moe.hpp
-index 32472c9037bf0faf91f6a9dea4fe71b3e0b86db0..dea9845f56dced2d8472bb3c9129b2c783efb36b 100644
+index 32472c9..e81b417 100644
 --- a/deep_gemm/include/deep_gemm/comm/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/comm/mega_moe.hpp
-@@ -98,19 +98,19 @@ __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
+@@ -93,24 +93,28 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
+ } while (false)
+ 
+ // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
+-template <const auto& kWorkspace, bool kLowLatency>
++template <const auto& kWorkspace, bool kLowLatency, bool kRunBalance = kWorkspace.config.load_balance>
+ __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
  void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+-                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
++                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
++                     uint32_t has_replicas = 0) {
      constexpr auto& kConfig = kWorkspace.config;
 -    constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
 -    constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
-+    constexpr uint32_t kNumExpertsPerRank = kConfig.expert_slots;
++    constexpr uint32_t kNumExpertsPerRank = kRunBalance ? kConfig.expert_slots : kConfig.experts_per_rank;
 +    constexpr uint32_t kNumExecutionExperts = kConfig.num_ranks * kNumExpertsPerRank;
      // Cover destination ranks and one expert per sending thread group, within the core budget.
 -    const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
-+    const uint32_t num_metadata_cores = kConfig.get_num_metadata_cores();
++    constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
++    constexpr uint32_t kSectorCores = (kNumExecutionExperts + kNumCountsPerSector - 1) / kNumCountsPerSector;
++    constexpr uint32_t kRequestedMetadataCores = kConfig.num_ranks > kSectorCores ? kConfig.num_ranks : kSectorCores;
++    const uint32_t num_metadata_cores = kRequestedMetadataCores < kNumAICores ? kRequestedMetadataCores : kNumAICores;
      const uint32_t thread_idx = threadIdx.x;
-
+ 
      if (core_idx < num_metadata_cores) {
          uint64_t next_epoch = 0;
 -        const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
@@ -270,50 +302,59 @@ index 32472c9037bf0faf91f6a9dea4fe71b3e0b86db0..dea9845f56dced2d8472bb3c9129b2c7
 -        __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
 +        __ubuf__ uint32_t ub_expert_send_count[kNumExecutionExperts];
          static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
-
+ 
          // Zero this core's expert counters
-@@ -126,8 +126,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+@@ -126,8 +130,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
              const auto previous = __builtin_bit_cast(layout::RetiredState,
                                                       asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
              next_epoch = previous.epoch + 1;
 -            const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
 -                kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
-+            const bool metadata_reusable = kConfig.load_balance or (previous.num_experts == kConfig.num_experts and
++            const bool metadata_reusable = kRunBalance or (previous.num_experts == kConfig.num_experts and
 +                kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end);
              for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                  const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
                  const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
-@@ -138,8 +138,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+@@ -138,8 +142,19 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
          } else {
              // Count and stage routes within this core's expert range
              for (uint32_t token_topk_idx = thread_idx - kNumThreadsPerWarp; token_topk_idx < num_tokens * kConfig.num_topk; token_topk_idx += layout::kNumDispatchThreads - kNumThreadsPerWarp) {
 -                const auto expert_idx = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx);
 -                assert(expert_idx == ~uint32_t{0} or expert_idx < kConfig.num_experts);
-+                const uint32_t expert_idx = kConfig.load_balance ?
-+                    asc_ldcg(kWorkspace.balance_plan.route_experts.get_ptr(buffer, token_topk_idx)) :
-+                    *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx);
++                uint32_t expert_idx;
++                if constexpr (kRunBalance) {
++                    if (has_replicas) {
++                        expert_idx = asc_ldcg(kWorkspace.balance_plan.route_experts.get_ptr(buffer, token_topk_idx));
++                    } else {
++                        const uint32_t raw_expert = asc_ldcg(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx));
++                        expert_idx = raw_expert == ~uint32_t{0} ? ~uint32_t{0} :
++                            (raw_expert / kConfig.experts_per_rank) * kConfig.expert_slots + (raw_expert % kConfig.experts_per_rank);
++                    }
++                } else {
++                    expert_idx = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx);
++                }
 +                assert(expert_idx == ~uint32_t{0} or expert_idx < kNumExecutionExperts);
                  // Core 0 initializes every route's destination before publishing this epoch
                  if (core_idx == 0)
                      *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
-@@ -214,7 +216,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+@@ -214,7 +229,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                      __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
                  *recv_count_ptr = 0;
                  prefix &= layout::kCountValueMask;
 -                *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
-+                if constexpr (not kConfig.load_balance)
++                if constexpr (not kRunBalance)
 +                    *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
              }
              num_src_ranks += asc_reduce_add(static_cast<uint32_t>(prefix != 0));
              #pragma unroll
-@@ -230,8 +233,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+@@ -230,8 +246,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
          }
          if (thread_idx == 0) {
              *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
 -            if (cumulative_local_expert_recv_stats != nullptr)
 -                asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
 +            if (cumulative_local_expert_recv_stats != nullptr and local_expert_idx < kConfig.experts_per_rank) {
-+                const uint32_t count = kConfig.load_balance ?
++                const uint32_t count = kRunBalance ?
 +                    asc_ldcg(kWorkspace.balance_plan.expert_totals.get_ptr(buffer, local_expert_idx)) : carry;
 +                asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(count));
 +            }
@@ -322,10 +363,10 @@ index 32472c9037bf0faf91f6a9dea4fe71b3e0b86db0..dea9845f56dced2d8472bb3c9129b2c7
      }
 diff --git a/deep_gemm/include/deep_gemm/comm/mega_moe_balance.hpp b/deep_gemm/include/deep_gemm/comm/mega_moe_balance.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee7463f58136f
+index 0000000..9eeb576
 --- /dev/null
 +++ b/deep_gemm/include/deep_gemm/comm/mega_moe_balance.hpp
-@@ -0,0 +1,659 @@
+@@ -0,0 +1,740 @@
 +#pragma once
 +
 +#include <deep_gemm/comm/mega_moe.hpp>
@@ -384,28 +425,44 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    });
 +}
 +
++__aicore__ inline uint32_t wait_for_balance_plan(__gm__ uint64_t* flag, uint64_t epoch, uint32_t rank) {
++    uint64_t word = 0;
++    wait_until([&]() __aicore__ {
++        word = asc_load_dev(flag);
++        if ((word >> 1) == epoch)
++            return true;
++        backoff();
++        return false;
++    }, [&]() __aicore__ {
++        __asc_aicore::printf("MegaMoE balance wait timeout: rank=%u core=%u site=%u expected=%llu actual=%llu\n",
++                             rank, block_idx, static_cast<uint32_t>(kWaitPlan), epoch, word >> 1);
++        assert(false && "balance wait plan");
++    });
++    return static_cast<uint32_t>(word & 1ull);
++}
++
 +__aicore__ inline uint64_t balance_now() {
 +    return static_cast<uint64_t>(asc_get_system_cycle());
 +}
 +
 +template <const auto& kWorkspace>
 +__aicore__ inline void balance_metric_set(__gm__ uint8_t* buffer, layout::BalanceMetric metric, uint64_t value) {
-+    *kWorkspace.balance_metrics.values.get_ptr(buffer, metric) = value;
++    asc_store_dev(kWorkspace.balance_metrics.values.get_ptr(buffer, metric), value);
 +}
 +
 +template <const auto& kWorkspace>
 +__aicore__ inline void balance_metric_add(__gm__ uint8_t* buffer, layout::BalanceMetric metric, uint64_t value) {
 +    const auto ptr = kWorkspace.balance_metrics.values.get_ptr(buffer, metric);
-+    *ptr = asc_load_dev(ptr) + value;
++    asc_store_dev(ptr, asc_load_dev(ptr) + value);
 +}
 +
 +template <const auto& kWorkspace>
 +__aicore__ inline void clear_balance_metrics(__gm__ uint8_t* buffer) {
 +    for (uint32_t metric = 0; metric < layout::kNumBalanceMetrics; ++metric)
-+        *kWorkspace.balance_metrics.values.get_ptr(buffer, metric) = 0;
++        asc_store_dev(kWorkspace.balance_metrics.values.get_ptr(buffer, metric), uint64_t{0});
 +    for (uint32_t core = 0; core < kNumAICores; ++core) {
-+        *kWorkspace.balance_metrics.owner_cycles.get_ptr(buffer, core) = 0;
-+        *kWorkspace.balance_metrics.owner_bytes.get_ptr(buffer, core) = 0;
++        asc_store_dev(kWorkspace.balance_metrics.owner_cycles.get_ptr(buffer, core), uint64_t{0});
++        asc_store_dev(kWorkspace.balance_metrics.owner_bytes.get_ptr(buffer, core), uint64_t{0});
 +    }
 +}
 +
@@ -464,7 +521,7 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    asc_threadfence();
 +}
 +
-+template <const auto& kWorkspace>
++template <const auto& kWorkspace, bool kBalanceDebug = false>
 +__aicore__ inline void build_balance_plan(__gm__ uint8_t* buffer, uint32_t rank, uint64_t epoch,
 +                                           __ubuf__ const int64_t* offsets) {
 +    constexpr auto& kConfig = kWorkspace.config;
@@ -480,7 +537,7 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    constexpr ub_ptr<layout::LocalRouteSegment> route_segments(1, kConfig.num_route_segments, source_plan.offset(1));
 +    static_assert(route_segments.offset(1) <= UBSizeBytes);
 +    auto replicas = replica_storage.ptr();
-+    const uint64_t total_start = balance_now();
++    const uint64_t total_start = kBalanceDebug ? balance_now() : 0;
 +
 +    // The previous round may still be receiving combines or reading its weight slots.
 +    for (uint32_t peer = 0; peer < kConfig.num_ranks; ++peer) {
@@ -495,8 +552,11 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    asc_vf_call<reduce_chunk_histogram<kWorkspace>>(dim3(layout::kNumDispatchThreads, 1, 1), buffer);
 +    notify<PIPE_V, PIPE_S>(kBalanceVFDone);
 +    wait<PIPE_V, PIPE_S>(kBalanceVFDone);
-+    const uint64_t hist_done = balance_now();
-+    balance_metric_set<kWorkspace>(buffer, layout::kBalanceHistCycles, hist_done - total_start);
++    uint64_t hist_done = 0;
++    if constexpr (kBalanceDebug) {
++        hist_done = balance_now();
++        balance_metric_set<kWorkspace>(buffer, layout::kBalanceHistCycles, hist_done - total_start);
++    }
 +    asc_sync_data_barrier(DSB_DDR);
 +    asc_store_dev(kWorkspace.balance_epoch.histogram.get_ptr(buffer), epoch);
 +
@@ -522,12 +582,36 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    for (uint32_t local = 0; local < kConfig.experts_per_rank; ++local)
 +        asc_store_dev(kWorkspace.balance_plan.expert_totals.get_ptr(buffer, local),
 +                      totals.ptr()[rank * kConfig.experts_per_rank + local]);
-+    const uint64_t peer_hist_done = balance_now();
-+    balance_metric_set<kWorkspace>(buffer, layout::kBalancePeerHistCycles, peer_hist_done - hist_done);
++    uint64_t peer_hist_done = 0;
++    if constexpr (kBalanceDebug) {
++        peer_hist_done = balance_now();
++        balance_metric_set<kWorkspace>(buffer, layout::kBalancePeerHistCycles, peer_hist_done - hist_done);
++    }
 +
 +    uint32_t loads[kConfig.num_ranks], used_slots[kConfig.num_ranks];
 +    balance::make_plan(kConfig.num_ranks, kConfig.experts_per_rank, kConfig.replica_slots, layout::BLOCK_M,
 +                       totals.ptr(), heads.ptr(), replicas, loads, used_slots);
++
++    uint64_t replica_jobs = 0, migrated_rows = 0;
++    for (uint32_t slot = 0; slot < kSlots; ++slot) {
++        if (replicas[slot].expert != balance::kNoReplica) {
++            ++replica_jobs;
++            if constexpr (kBalanceDebug)
++                migrated_rows += replicas[slot].end - replicas[slot].begin;
++        }
++    }
++    if constexpr (kBalanceDebug) {
++        balance_metric_set<kWorkspace>(buffer, layout::kBalanceReplicaJobs, replica_jobs);
++        balance_metric_set<kWorkspace>(buffer, layout::kBalanceMigratedRows, migrated_rows);
++    }
++    if (replica_jobs == 0) {
++        // Short-circuit route planning and DMA publication when no expert is replicated.
++        if constexpr (kBalanceDebug)
++            balance_metric_set<kWorkspace>(buffer, layout::kBalancePlanCycles, balance_now() - peer_hist_done);
++        asc_sync_data_barrier(DSB_DDR);
++        asc_store_dev(kWorkspace.balance_epoch.plan.get_ptr(buffer), epoch << 1);
++        return;
++    }
 +
 +    for (uint32_t segment = 0; segment < kConfig.num_route_segments; ++segment) {
 +        route_segments.ptr()[segment].expert = balance::kNoReplica;
@@ -541,9 +625,16 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +        kConfig.num_route_segments, source_counts.ptr(), totals.ptr(), replicas, heads.ptr(),
 +        source_plan.ptr(), route_segments.ptr(), plan_error);
 +    if (plan_error) {
-+        // Validation observes the impossible local count and falls back to home.
-+        source_plan.ptr()[0] = (uint64_t{balance::kNoReplica} << 32) |
-+            (source_counts.ptr()[rank * kHistogramWords] + 1);
++        if constexpr (kBalanceDebug) {
++            // Validation observes the impossible local count and falls back to home.
++            source_plan.ptr()[0] = (uint64_t{balance::kNoReplica} << 32) |
++                (source_counts.ptr()[rank * kHistogramWords] + 1);
++        } else {
++            // Production kernel falls back cleanly to home experts via the 0-replica path.
++            asc_sync_data_barrier(DSB_DDR);
++            asc_store_dev(kWorkspace.balance_epoch.plan.get_ptr(buffer), epoch << 1);
++            return;
++        }
 +    }
 +
 +    for (uint32_t slot = 0; slot < kSlots; ++slot) {
@@ -573,21 +664,13 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +                  kConfig.num_route_segments * sizeof(layout::LocalRouteSegment), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
 +    notify<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
 +    wait<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
-+    uint64_t replica_jobs = 0, migrated_rows = 0;
-+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
-+        if (replicas[slot].expert != balance::kNoReplica) {
-+            ++replica_jobs;
-+            migrated_rows += replicas[slot].end - replicas[slot].begin;
-+        }
-+    }
-+    balance_metric_set<kWorkspace>(buffer, layout::kBalanceReplicaJobs, replica_jobs);
-+    balance_metric_set<kWorkspace>(buffer, layout::kBalanceMigratedRows, migrated_rows);
-+    balance_metric_set<kWorkspace>(buffer, layout::kBalancePlanCycles, balance_now() - peer_hist_done);
++    if constexpr (kBalanceDebug)
++        balance_metric_set<kWorkspace>(buffer, layout::kBalancePlanCycles, balance_now() - peer_hist_done);
 +    asc_sync_data_barrier(DSB_DDR);
-+    asc_store_dev(kWorkspace.balance_epoch.plan.get_ptr(buffer), epoch);
++    asc_store_dev(kWorkspace.balance_epoch.plan.get_ptr(buffer), (epoch << 1) | 1ull);
 +}
 +
-+template <const auto& kWorkspace>
++template <const auto& kWorkspace, bool kBalanceDebug = false>
 +__aicore__ inline void remap_balance_routes_parallel(__gm__ uint8_t* buffer, uint32_t core, uint32_t num_tokens, uint64_t epoch) {
 +    constexpr auto& kConfig = kWorkspace.config;
 +    constexpr uint32_t kExperts = kConfig.num_experts;
@@ -600,7 +683,7 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    alignas(32) __ubuf__ uint64_t source_plan[kExperts];
 +    alignas(32) __ubuf__ uint32_t route_segments[kConfig.num_route_segments * kRouteWords];
 +    alignas(32) __ubuf__ uint32_t ordinals[kExperts], cursors[kExperts];
-+    alignas(32) __ubuf__ uint32_t actual[kStride];
++    alignas(32) __ubuf__ uint32_t actual[kBalanceDebug ? kStride : 1];
 +    alignas(32) __ubuf__ int64_t topk_batch[kRemapBatchRoutes];
 +    alignas(32) __ubuf__ uint32_t route_batch[kRemapBatchRoutes];
 +
@@ -620,8 +703,10 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    notify<PIPE_MTE2, PIPE_S>(kBalanceHistogramLoaded);
 +    wait<PIPE_MTE2, PIPE_S>(kBalanceHistogramLoaded);
 +
-+    for (uint32_t slot = 0; slot < kStride; ++slot)
-+        actual[slot] = 0;
++    if constexpr (kBalanceDebug) {
++        for (uint32_t slot = 0; slot < kStride; ++slot)
++            actual[slot] = 0;
++    }
 +    for (uint32_t expert = 0; expert < kExperts; ++expert)
 +        cursors[expert] = static_cast<uint32_t>(source_plan[expert] >> 32);
 +
@@ -648,36 +733,49 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +                const uint32_t ordinal = ordinals[expert]++;
 +                uint32_t segment = cursors[expert];
 +                if (segment != balance::kNoReplica) {
-+                    const uint32_t local_count = static_cast<uint32_t>(source_plan[expert]);
-+                    for (uint32_t depth = 0; segment != balance::kNoReplica; ++depth) {
-+                        if (depth >= kConfig.num_route_segments or segment >= kConfig.num_route_segments) {
++                    if constexpr (kBalanceDebug) {
++                        const uint32_t local_count = static_cast<uint32_t>(source_plan[expert]);
++                        for (uint32_t depth = 0; segment != balance::kNoReplica; ++depth) {
++                            if (depth >= kConfig.num_route_segments or segment >= kConfig.num_route_segments) {
++                                error = true;
++                                segment = balance::kNoReplica;
++                                break;
++                            }
++                            const uint32_t base = segment * kRouteWords;
++                            if (route_segments[base] != expert) {
++                                error = true;
++                                segment = balance::kNoReplica;
++                                break;
++                            }
++                            if (ordinal < route_segments[base + 2]) {
++                                execution_expert = route_segments[base + 1];
++                                break;
++                            }
++                            segment = route_segments[base + 3];
++                        }
++                        if (segment == balance::kNoReplica or ordinal >= local_count)
 +                            error = true;
-+                            segment = balance::kNoReplica;
-+                            break;
++                    } else {
++                        while (segment != balance::kNoReplica) {
++                            const uint32_t base = segment * kRouteWords;
++                            if (ordinal < route_segments[base + 2]) {
++                                execution_expert = route_segments[base + 1];
++                                break;
++                            }
++                            segment = route_segments[base + 3];
 +                        }
-+                        const uint32_t base = segment * kRouteWords;
-+                        if (route_segments[base] != expert) {
-+                            error = true;
-+                            segment = balance::kNoReplica;
-+                            break;
-+                        }
-+                        if (ordinal < route_segments[base + 2]) {
-+                            execution_expert = route_segments[base + 1];
-+                            break;
-+                        }
-+                        segment = route_segments[base + 3];
 +                    }
-+                    if (segment == balance::kNoReplica or ordinal >= local_count)
-+                        error = true;
 +                }
 +                cursors[expert] = segment;
 +            }
-+            if (execution_expert != ~uint32_t{0} and execution_expert >= kExecutionExperts) {
-+                error = true;
-+                execution_expert = expert / kConfig.experts_per_rank * kConfig.expert_slots + expert % kConfig.experts_per_rank;
++            if constexpr (kBalanceDebug) {
++                if (execution_expert != ~uint32_t{0} and execution_expert >= kExecutionExperts) {
++                    error = true;
++                    execution_expert = expert / kConfig.experts_per_rank * kConfig.expert_slots + expert % kConfig.experts_per_rank;
++                }
++                if (execution_expert < kExecutionExperts)
++                    ++actual[execution_expert];
 +            }
-+            if (execution_expert < kExecutionExperts)
-+                ++actual[execution_expert];
 +            route_batch[idx] = execution_expert;
 +        }
 +        notify<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
@@ -688,13 +786,15 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +        wait<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
 +    }
 +
-+    notify<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
-+    wait<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
-+    copy_ub_to_gm(kWorkspace.balance_plan.remap_counts.get_ptr(buffer, core * kStride), actual,
-+                  1, kStride, kStride * sizeof(uint32_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-+    notify<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
-+    wait<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
-+    asc_store_dev(kWorkspace.balance_plan.remap_errors.get_ptr(buffer, core), static_cast<uint32_t>(error));
++    if constexpr (kBalanceDebug) {
++        notify<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
++        wait<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
++        copy_ub_to_gm(kWorkspace.balance_plan.remap_counts.get_ptr(buffer, core * kStride), actual,
++                      1, kStride, kStride * sizeof(uint32_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
++        notify<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
++        wait<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
++        asc_store_dev(kWorkspace.balance_plan.remap_errors.get_ptr(buffer, core), static_cast<uint32_t>(error));
++    }
 +    asc_sync_data_barrier(DSB_DDR);
 +    asc_store_dev(kWorkspace.balance_epoch.apply_done.get_ptr(buffer, core), epoch);
 +}
@@ -803,17 +903,21 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +}
 +
 +// kTimer only adds timer marks on the phase boundaries; the no-timer specialization is unchanged.
-+template <const auto& kWorkspace, bool kTimer = false>
-+__aicore__ inline void prepare_balance(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core, uint32_t num_tokens,
-+                                       __ubuf__ const int64_t* offsets, const layout::Weights& weights,
-+                                       PipelineTimer<kTimer>& timer) {
++// kBalanceDebug=false strips validate_balance_routes and balance_metrics overhead from the production kernel.
++// Returns 1 if any expert replicas were planned for this round, or 0 on the 0-replica short-circuit.
++template <const auto& kWorkspace, bool kTimer = false, bool kBalanceDebug = false>
++__aicore__ inline uint32_t prepare_balance(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core, uint32_t num_tokens,
++                                           __ubuf__ const int64_t* offsets, const layout::Weights& weights,
++                                           PipelineTimer<kTimer>& timer) {
 +    constexpr auto& kConfig = kWorkspace.config;
 +    const uint64_t epoch = asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1;
 +    const uint32_t num_routes = num_tokens * kConfig.num_topk;
-+    const uint64_t prepare_start = balance_now();
++    const uint64_t prepare_start = kBalanceDebug ? balance_now() : 0;
 +    const int64_t timer_hist = timer.now();
-+    if (core == 0)
-+        clear_balance_metrics<kWorkspace>(buffer);
++    if constexpr (kBalanceDebug) {
++        if (core == 0)
++            clear_balance_metrics<kWorkspace>(buffer);
++    }
 +
 +    const uint32_t token_begin = static_cast<uint64_t>(num_tokens) * core / kNumAICores;
 +    const uint32_t token_end = static_cast<uint64_t>(num_tokens) * (core + 1) / kNumAICores;
@@ -827,12 +931,24 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +
 +    const int64_t timer_sync = timer.now();
 +    if (core == 0)
-+        build_balance_plan<kWorkspace>(buffer, rank, epoch, offsets);
-+    wait_for_balance_epoch(kWorkspace.balance_epoch.plan.get_ptr(buffer), epoch, rank, kWaitPlan);
++        build_balance_plan<kWorkspace, kBalanceDebug>(buffer, rank, epoch, offsets);
++    const uint32_t has_replicas = wait_for_balance_plan(kWorkspace.balance_epoch.plan.get_ptr(buffer), epoch, rank);
 +    // The round's first cross-rank wait (peer retire) ends once the plan is available, so this is
 +    // the once-per-lane CROSS_RANK_SYNC mark; the metadata wait of the plain kernel is not written.
 +    timer.mark_cross_rank(timer_sync);
 +    asc_sync_data_barrier(DSB_DDR);
++
++    // When make_plan produces zero replicas on every rank, skip route remapping,
++    // validation, and owner weight push; build_metadata maps directly from topk_idx.
++    if (not has_replicas) {
++        if constexpr (kBalanceDebug) {
++            if (core == 0) {
++                balance_metric_set<kWorkspace>(buffer, layout::kBalancePrepareCycles, balance_now() - prepare_start);
++                asc_sync_data_barrier(DSB_DDR);
++            }
++        }
++        return 0u;
++    }
 +    constexpr uint32_t kPairCount = kConfig.num_ranks * kConfig.replica_slots;
 +    // Acquire the MTE3-published table through MTE2, matching the peer
 +    // histogram path instead of relying on scalar DCache behavior.
@@ -844,38 +960,41 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +    wait<PIPE_MTE2, PIPE_S>(kBalanceHistogramLoaded);
 +
 +    const int64_t timer_remap = timer.now();
-+    const uint64_t remap_start = balance_now();
-+    remap_balance_routes_parallel<kWorkspace>(buffer, core, num_tokens, epoch);
++    const uint64_t remap_start = kBalanceDebug ? balance_now() : 0;
++    remap_balance_routes_parallel<kWorkspace, kBalanceDebug>(buffer, core, num_tokens, epoch);
 +    if (core == 0) {
 +        for (uint32_t worker = 0; worker < kNumAICores; ++worker)
 +            wait_for_balance_epoch(kWorkspace.balance_epoch.apply_done.get_ptr(buffer, worker), epoch, rank, kWaitApplyDone);
 +        // Same boundary as the remap metric: every worker has applied its remap
 +        timer.mark_fixed(mega_moe_timer::kSlotBalanceRemap, timer_remap);
-+        balance_metric_set<kWorkspace>(buffer, layout::kBalanceRemapCycles, balance_now() - remap_start);
-+        const int64_t timer_validate = timer.now();
-+        const uint64_t validate_start = balance_now();
-+        asc_sync_data_barrier(DSB_DDR);
-+        asc_vf_call<reduce_execution_counts<kWorkspace>>(dim3(layout::kNumDispatchThreads, 1, 1), buffer);
-+        notify<PIPE_V, PIPE_S>(kBalanceVFDone);
-+        wait<PIPE_V, PIPE_S>(kBalanceVFDone);
-+        asc_sync_data_barrier(DSB_DDR);
-+        validate_balance_routes<kWorkspace>(buffer, num_routes, replicas);
-+        balance_metric_set<kWorkspace>(buffer, layout::kBalanceValidateCycles, balance_now() - validate_start);
-+        balance_metric_set<kWorkspace>(buffer, layout::kBalancePrepareCycles, balance_now() - prepare_start);
-+        asc_sync_data_barrier(DSB_DDR);
-+        // Metadata depends on validated routes, not on every replica weight.
-+        // Replica consumers still wait for their individual layer/slot ready.
-+        asc_store_dev(kWorkspace.balance_epoch.all_remapped.get_ptr(buffer), epoch);
-+        timer.mark_fixed(mega_moe_timer::kSlotBalanceValidate, timer_validate);
++        if constexpr (kBalanceDebug) {
++            balance_metric_set<kWorkspace>(buffer, layout::kBalanceRemapCycles, balance_now() - remap_start);
++            const int64_t timer_validate = timer.now();
++            const uint64_t validate_start = balance_now();
++            asc_sync_data_barrier(DSB_DDR);
++            asc_vf_call<reduce_execution_counts<kWorkspace>>(dim3(layout::kNumDispatchThreads, 1, 1), buffer);
++            notify<PIPE_V, PIPE_S>(kBalanceVFDone);
++            wait<PIPE_V, PIPE_S>(kBalanceVFDone);
++            asc_sync_data_barrier(DSB_DDR);
++            validate_balance_routes<kWorkspace>(buffer, num_routes, replicas);
++            balance_metric_set<kWorkspace>(buffer, layout::kBalanceValidateCycles, balance_now() - validate_start);
++            balance_metric_set<kWorkspace>(buffer, layout::kBalancePrepareCycles, balance_now() - prepare_start);
++            asc_sync_data_barrier(DSB_DDR);
++            asc_store_dev(kWorkspace.balance_epoch.all_remapped.get_ptr(buffer), epoch);
++            timer.mark_fixed(mega_moe_timer::kSlotBalanceValidate, timer_validate);
++        } else {
++            asc_sync_data_barrier(DSB_DDR);
++            asc_store_dev(kWorkspace.balance_epoch.all_remapped.get_ptr(buffer), epoch);
++        }
 +    } else {
 +        timer.mark_fixed(mega_moe_timer::kSlotBalanceRemap, timer_remap);
 +    }
 +
 +    // Each (destination, slot, layer) has exactly one AIV owner. Other cores
-+    // start their owned pairs while core 0 validates the parallel remap.
++    // start their owned pairs while core 0 finishes synchronizing the parallel remap.
 +    const int64_t timer_owner = timer.now();
 +    uint32_t timer_jobs = 0;
-+    const uint64_t owner_start = balance_now();
++    const uint64_t owner_start = kBalanceDebug ? balance_now() : 0;
 +    uint64_t owner_bytes = 0;
 +    constexpr uint32_t kOwnerCoreBegin = kConfig.get_weight_owner_core_begin();
 +    balance::for_each_weight_owner_job(
@@ -891,7 +1010,8 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +            const auto src = layer == 0 ? weights.l1 : weights.l2;
 +            const uint64_t data_bytes = storage.elements_per_expert / 2;
 +            const uint64_t sf_elems = storage.elements_per_expert / MX_SF_DIVISOR;
-+            owner_bytes += data_bytes + sf_elems * sizeof(int16_t);
++            if constexpr (kBalanceDebug)
++                owner_bytes += data_bytes + sf_elems * sizeof(int16_t);
 +            push_balance_blob(const_cast<__gm__ uint8_t*>(dst.data), src.data + local_expert * data_bytes, data_bytes);
 +            push_balance_blob(reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ int16_t*>(dst.sf)),
 +                              reinterpret_cast<__gm__ const uint8_t*>(src.sf + local_expert * sf_elems),
@@ -903,28 +1023,30 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +            if constexpr (kTimer)
 +                ++timer_jobs;
 +        });
-+    const uint64_t owner_cycles = balance_now() - owner_start;
 +    // Cores without owned jobs leave the envelope unwritten
 +    if (timer_jobs != 0)
 +        timer.mark_fixed(mega_moe_timer::kSlotBalanceWeightPush, timer_owner);
-+    replicas[0] = static_cast<uint32_t>(owner_cycles);
-+    replicas[1] = static_cast<uint32_t>(owner_cycles >> 32);
-+    replicas[2] = static_cast<uint32_t>(owner_bytes);
-+    replicas[3] = static_cast<uint32_t>(owner_bytes >> 32);
-+    static_assert(kWorkspace.balance_metrics.owner_bytes.offset ==
-+                  kWorkspace.balance_metrics.owner_cycles.offset + kNumAICores * kL2SectorBytes);
-+    notify<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
-+    wait<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
-+    copy_ub_to_gm(reinterpret_cast<__gm__ uint32_t*>(kWorkspace.balance_metrics.owner_cycles.get_ptr(buffer, core)),
-+                  replicas, 2, 2, kNumAICores * kL2SectorBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-+    notify<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
-+    wait<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
-+    asc_sync_data_barrier(DSB_DDR);
-+    asc_store_dev(kWorkspace.balance_epoch.remapped.get_ptr(buffer, core), epoch);
-+    // Owner completion is consumed by final metrics collection after combine;
-+    // it does not gate metadata. Only remap validation gates this point.
++    if constexpr (kBalanceDebug) {
++        const uint64_t owner_cycles = balance_now() - owner_start;
++        replicas[0] = static_cast<uint32_t>(owner_cycles);
++        replicas[1] = static_cast<uint32_t>(owner_cycles >> 32);
++        replicas[2] = static_cast<uint32_t>(owner_bytes);
++        replicas[3] = static_cast<uint32_t>(owner_bytes >> 32);
++        static_assert(kWorkspace.balance_metrics.owner_bytes.offset ==
++                      kWorkspace.balance_metrics.owner_cycles.offset + kNumAICores * kL2SectorBytes);
++        notify<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
++        wait<PIPE_S, PIPE_MTE3>(kBalanceMetricStageReady);
++        copy_ub_to_gm(reinterpret_cast<__gm__ uint32_t*>(kWorkspace.balance_metrics.owner_cycles.get_ptr(buffer, core)),
++                      replicas, 2, 2, kNumAICores * kL2SectorBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
++        notify<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
++        wait<PIPE_MTE3, PIPE_S>(kBalanceCopyDone);
++        asc_sync_data_barrier(DSB_DDR);
++        asc_store_dev(kWorkspace.balance_epoch.remapped.get_ptr(buffer, core), epoch);
++    }
++    // Wait for all workers' parallel remap before reading route_experts in build_metadata.
 +    wait_for_balance_epoch(kWorkspace.balance_epoch.all_remapped.get_ptr(buffer), epoch, rank, kWaitAllRemapped);
 +    asc_sync_data_barrier(DSB_DDR);
++    return 1u;
 +}
 +
 +template <const auto& kWorkspace>
@@ -986,7 +1108,7 @@ index 0000000000000000000000000000000000000000..bfbf7dddfc6e7c2564e9d01dd38ee746
 +
 +} // namespace deep_gemm::mega_moe::comm
 diff --git a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
-index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1ccd378fddd 100644
+index 464fac8..e44cc7a 100644
 --- a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
 @@ -14,6 +14,7 @@ constexpr uint32_t kNumCompletionMBlocks = 16;
@@ -994,15 +1116,15 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
  constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
  constexpr uint32_t kNumMaxRanks = 256, kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
 +constexpr uint32_t kNumReplicaSlots = 2, kMaxBalanceRanks = 16;
-
+ 
  using deep_gemm::layout::SymBuffer;
-
+ 
 @@ -53,13 +54,21 @@ struct Config {
      uint32_t num_topk;
      uint32_t hidden;
      uint32_t intermediate_hidden;
 +    bool load_balance = false;
-
+ 
      const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
      const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
 +    const uint32_t experts_per_rank = num_experts / num_ranks;
@@ -1012,13 +1134,13 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 +    const uint32_t remap_count_stride = aligned(execution_experts, kDataBlockBytes / sizeof(uint32_t));
 +    // Replicated experts need at most one home segment plus one segment per replica slot.
 +    const uint32_t num_route_segments = num_experts + num_ranks * replica_slots;
-
+ 
      // Reserve complete sectors of packed index/weight entries
      const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
 -    const uint64_t num_src_indices = static_cast<uint64_t>(num_experts) * num_src_slots_per_expert;
 +    const uint64_t num_src_indices = static_cast<uint64_t>(num_ranks) * expert_slots * num_src_slots_per_expert;
      const uint32_t num_padded_shared_rows = aligned(num_max_tokens_per_rank, BLOCK_M);
-
+ 
      const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, BLOCK_M) : 0;
 @@ -76,13 +85,24 @@ struct Config {
      constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
@@ -1035,7 +1157,7 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 +        const uint32_t send_cores = get_num_metadata_cores();
 +        return send_cores > prefix_cores ? send_cores : prefix_cores;
 +    }
-
+ 
      // Reserve for the larger of normal (BLOCK_M) and low-latency (BLOCK_M / 2, T <= kNumFastSrcSlotsPerExpert)
      constexpr __aicore__ uint64_t get_num_max_m_blocks() const {
          const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, BLOCK_M);
@@ -1044,7 +1166,7 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 -        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + num_experts / num_ranks;
 +        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + expert_slots;
      }
-
+ 
      template <bool kLowLatency>
 @@ -111,7 +131,7 @@ struct Config {
          uint32_t local_expert_idx, uint32_t src_rank_idx, uint32_t src_slot_idx, uint32_t num_slots = 0) const {
@@ -1053,12 +1175,12 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 -        return (src_idx / 8 * (num_experts / num_ranks) + local_expert_idx) * 8 + src_idx % 8;
 +        return (src_idx / 8 * expert_slots + local_expert_idx) * 8 + src_idx % 8;
      }
-
+ 
      constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(uint32_t src_rank_idx, uint32_t local_expert_idx) const {
 @@ -171,6 +191,40 @@ struct RetiredState {
      uint64_t epoch, num_experts, metadata_end, reserved;
  };
-
+ 
 +struct ExpertReplica {
 +    uint32_t expert;
 +    uint32_t begin;
@@ -1099,7 +1221,7 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 @@ -193,6 +247,22 @@ public:
              sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
      };
-
+ 
 +    struct ReplicaWeights {
 +        uint64_t elements_per_expert;
 +        Buffer<uint8_t> data;
@@ -1118,7 +1240,7 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 +
      Config config;
      uint32_t num_max_progress_blocks;
-
+ 
 @@ -206,6 +276,33 @@ public:
      Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
      Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
@@ -1150,13 +1272,13 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 +        .all_remapped = {next_offset, config.load_balance},
 +        .weights = {next_offset, 2 * config.replica_slots}
 +    };
-
+ 
      // Reserved by the base; only active counters are reset by the kernel.
      struct {
 @@ -218,8 +315,8 @@ public:
          .metadata_ready = {next_offset, kNumAICores},
      };
-
+ 
 -    Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
 -    Buffer<uint32_t> expert_src_m_stride{next_offset, config.num_experts / config.num_ranks, kL2SectorBytes};
 +    Buffer<uint32_t> expert_src_m_end{next_offset, config.expert_slots * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
@@ -1167,7 +1289,7 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 @@ -264,6 +361,34 @@ public:
      Buffer<uint32_t> token_dst_metadata{
          next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
-
+ 
 +    struct {
 +        Buffer<uint32_t> histogram;
 +        Buffer<uint64_t> source_plan; // Local segment head [63:32], local route count [31:0]
@@ -1197,14 +1319,14 @@ index 464fac8c8dd037e36b1a5be5623fce3ab5396a78..e44cc7aea4b4680ea46998fdb190a1cc
 +    };
 +
      const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
-
+ 
      constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
 diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
-index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2fc06ad519 100644
+index f9f2847..3fc41b7 100644
 --- a/deep_gemm/include/deep_gemm/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
 @@ -2,9 +2,11 @@
-
+ 
  #include <deep_gemm/ascend.hpp>
  #include <deep_gemm/comm/mega_moe.hpp>
 +#include <deep_gemm/comm/mega_moe_balance.hpp>
@@ -1212,7 +1334,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
  #include <deep_gemm/scheduler/mega_moe.hpp>
  #include <deep_gemm/simd/mega_moe.hpp>
 +#include <deep_gemm/mega_moe_timer_device.hpp>
-
+ 
  #include <c_api/asc_simd.h>
  #include <c_api/cache_ctrl/cache_ctrl.h>
 @@ -64,6 +66,8 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_V> kNZEmpty{0};
@@ -1223,11 +1345,11 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +constexpr PipeEvent<PIPE_V, PIPE_S> kTimerVFence{1};
  constexpr PipeEvent<PIPE_MTE2, PIPE_V> kOffsetsFull{0};
  constexpr IntraBlockEvent<0> kMetadataFull{2};
-
+ 
 @@ -329,12 +333,13 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
      return true;
  }
-
+ 
 -template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type,
 +template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer = false,
            typename epilogue_fn_t = decltype([]() __aicore__ { return true; })>
@@ -1263,7 +1385,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +        assert(false && "combine route ready timeout");
      });
 +    timer.mark_fixed(mega_moe_timer::kSlotUnpermute, timer_unpermute);
-
+ 
      // Empty ranks also wait for peer writes before the next invocation reuses scratch
 +    const int64_t timer_unpermute_wait = timer.now();
      for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
@@ -1278,10 +1400,10 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
      }
 +    timer.mark_fixed(mega_moe_timer::kSlotUnpermuteWait, timer_unpermute_wait);
  }
-
+ 
  // AIV0: FP4 weights -> FP8 NZ -> L1B
 -template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
-+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer = false>
++template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer = false, bool kRunBalance = kWorkspace.config.load_balance>
  __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                              uint32_t num_tokens, CombineReduceState<kWorkspace>& reduce, uint32_t num_routed_m_blocks,
 -                                            const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
@@ -1289,18 +1411,20 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +                                            __gm__ rmsnorm_type* rms_weight, float rms_eps,
 +                                            PipelineTimer<kTimer>& timer) {
      constexpr auto& kConfig = kWorkspace.config;
-
+ 
      constexpr uint32_t FRAC_K = get_frac_k<uint8_t>();
-@@ -423,8 +436,11 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
-
+@@ -422,9 +435,12 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
+     notify<PIPE_MTE3, PIPE_V, kNumNZStages>(kNZEmpty);
+ 
      sched::LinearTaskState schedule{{0, 0, ~0u, ~0u}};
-     sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
+-    sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
++    sched::ExpertCursor<kWorkspace, kLowLatency, kRunBalance> expert_cursors[2]{};
 +    uint32_t selected_experts[2]{~0u, ~0u};
 +    layout::LinearWeights selected_weights[2]{};
      uint32_t fp4_stage_idx = 0, nz_stage_idx = 0;
      uint32_t l1b_stage_idx = 0;
 +    const int64_t timer_moe_loop = timer.now();
-
+ 
      while (true) {
          sched::BlockPhase block_phase;
 @@ -443,10 +459,20 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
@@ -1315,7 +1439,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +        const int64_t timer_prologue = timer.now();
 +        const uint32_t expert = expert_cursors[layer_idx].local_expert_idx;
 +        __gm__ const uint8_t* weight_data;
-+        if constexpr (kConfig.load_balance) {
++        if constexpr (kRunBalance) {
 +            if (selected_experts[layer_idx] != expert) {
 +                selected_weights[layer_idx] = comm::balance_weights<kWorkspace, kTimer>(buffer, rank_idx, expert, layer_idx, weights, timer);
 +                selected_experts[layer_idx] = expert;
@@ -1325,7 +1449,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +            const uint64_t weight_block_idx = uint64_t{expert} * num_n_blocks + n_block_idx;
 +            weight_data = (is_linear1 ? weights.l1.data : weights.l2.data) + weight_block_idx * BLOCK_N * (num_k / 2);
 +        }
-
+ 
          for (uint32_t k_idx = 0; k_idx < num_k; k_idx += BLOCK_K) {
              // valid_k remains a multiple of MAD_K, including the final K block
 @@ -478,13 +504,17 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
@@ -1337,10 +1461,10 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
      }
 +    timer.mark_fixed(mega_moe_timer::kSlotMoeLoop, timer_moe_loop);
  }
-
+ 
  // AIC: shared and routed GEMMs
 -template <const auto& kWorkspace, bool kLowLatency>
-+template <const auto& kWorkspace, bool kLowLatency, bool kTimer = false>
++template <const auto& kWorkspace, bool kLowLatency, bool kTimer = false, bool kRunBalance = kWorkspace.config.load_balance>
  __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
 -                                         const layout::Weights& weights, uint32_t core_idx) {
 +                                         const layout::Weights& weights, uint32_t core_idx,
@@ -1348,10 +1472,12 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
      constexpr auto& kConfig = kWorkspace.config;
      constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
      constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
-@@ -511,6 +541,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
-
+@@ -510,7 +540,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+     notify<PIPE_MTE1, PIPE_MTE2, kNumSFStages>(kSFEmpty);
+ 
      sched::LinearTaskState schedule;
-     sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
+-    sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
++    sched::ExpertCursor<kWorkspace, kLowLatency, kRunBalance> expert_cursors[2]{};
 +    uint32_t selected_experts[2]{~0u, ~0u};
 +    layout::LinearWeights selected_weights[2]{};
      uint32_t l1_stage_idx = 0;
@@ -1362,7 +1488,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
      bool metadata_ready = false;
      const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 +    const int64_t timer_moe_loop = timer.now();
-
+ 
      while (true) {
          sched::BlockPhase block_phase;
 @@ -529,7 +562,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
@@ -1383,7 +1509,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +        uint64_t weight_block_idx = is_shared ? n_block_idx :
              static_cast<uint64_t>(expert_cursors[layer_idx].local_expert_idx) * num_n_blocks + n_block_idx;
 +        auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
-+        if constexpr (kConfig.load_balance) {
++        if constexpr (kRunBalance) {
 +            if (not is_shared) {
 +                const uint32_t expert = expert_cursors[layer_idx].local_expert_idx;
 +                if (selected_experts[layer_idx] != expert) {
@@ -1396,12 +1522,12 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +        }
          const uint64_t sf_offset = weight_block_idx * num_sf_pairs * BLOCK_N;
 -        const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
-
+ 
          // Hand L1B over to AIV0 after shared tasks
          if (not is_shared and not routed_l1b_initialized) {
 @@ -606,11 +652,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                  }
-
+ 
                  // Prefetch independent weights before waiting for activations
 -                if (k_idx == 0 and (not is_shared or not is_linear1))
 +                if (k_idx == 0 and (not is_shared or not is_linear1)) {
@@ -1414,7 +1540,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +                    timer.mark_dyn(is_linear1 ? mega_moe_timer::kDynG1Wait : mega_moe_timer::kDynG2Wait,
 +                                   timer_wait);
 +                }
-
+ 
                  // Load activations and scales
                  if (not is_shared)
 @@ -639,6 +690,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
@@ -1423,7 +1549,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
                      wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
 +                // CANN Seg semantics: the cross-rank/L1 waits above stay outside the compute bar.
 +                timer.seg_begin();
-
+ 
                  // Double-buffer A and B across K
                  for (uint32_t k_mad_idx = 0; k_mad_idx < valid_k; k_mad_idx += MAD_K) {
 @@ -710,15 +763,19 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
@@ -1439,7 +1565,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
          else
              compute.template operator()<BLOCK_M>();
 +        timer.mark_stage(is_linear1 ? mega_moe_timer::kDynG1Mmad : mega_moe_timer::kDynG2Mmad);
-
+ 
          asc_store_dev(num_issued_gemms_ptr, ++ num_issued_gemms);
      }
 +    timer.mark_fixed(mega_moe_timer::kSlotMoeLoop, timer_moe_loop);
@@ -1448,10 +1574,10 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
      asc_sync_block_wait(PIPE_S, kCleanupReadyID);
 @@ -745,11 +802,12 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
  }
-
+ 
  // AIV1: epilogue, dispatch, and combine
 -template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
-+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer = false>
++template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer = false, bool kRunBalance = kWorkspace.config.load_balance>
  __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                            uint32_t num_tokens, uint32_t rank_idx,
                                            CombineReduceState<kWorkspace>& reduce,
@@ -1474,10 +1600,19 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
      const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
          const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
          // FIX has retired; only the other stages need to follow MTE3 stores.
+@@ -838,7 +898,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+         uint32_t stage_idx = 0;
+         uint32_t m_idx_in_block;
+         uint32_t valid_m;
+-        sched::ExpertCursor<kWorkspace, kLowLatency> expert;
++        sched::ExpertCursor<kWorkspace, kLowLatency, kRunBalance> expert;
+ 
+         // Permute the concatenated source rows without changing their counts
+         uint32_t src_m_stride = 1;
 @@ -875,6 +935,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                  pull.src_rank_idx = 0;
          }
-
+ 
 +        const int64_t timer_dispatch = timer.now();
          for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
              const uint32_t m_idx_in_block = pull.m_idx_in_block;
@@ -1502,12 +1637,21 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
              asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
          }
 +        timer.mark_dyn(mega_moe_timer::kDynDispatch, timer_dispatch);
-
+ 
          if (pull.m_idx_in_block >= pull.valid_m) {
              publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
+@@ -951,7 +1015,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+ 
+     struct EpilogueState {
+         sched::LinearTaskState schedule;
+-        sched::ExpertCursor<kWorkspace, kLowLatency> expert;
++        sched::ExpertCursor<kWorkspace, kLowLatency, kRunBalance> expert;
+         uint32_t task_idx;
+         uint32_t valid_m;
+         sched::BlockPhase phase = sched::BlockPhase::kNone;
 @@ -1020,9 +1084,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                  wait<PIPE_MTE2, PIPE_V>(kTopkFull);
-
+ 
              // Apply SwiGLU and quantize one epilogue stage in place
 +            timer.stage_begin();
              const auto ub_input = ub_accum[stage_idx].ptr();
@@ -1526,7 +1670,7 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +                wait<PIPE_V, PIPE_S>(kTimerVFence);
 +            }
 +            timer.seg_end();
-
+ 
              const uint32_t n_block_idx = epi.task_idx % num_n_blocks;
              const uint64_t output_m_idx = static_cast<uint64_t>(
 @@ -1052,6 +1123,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
@@ -1535,13 +1679,22 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
              notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, stage_idx);
 +            if (not is_shared)
 +                timer.mark_stage(mega_moe_timer::kDynG1Epilogue);
-
+ 
              if (epi.m_idx_in_block != epi.valid_m)
                  return;
+@@ -1075,7 +1148,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+     };
+ 
+     struct CombinePushState {
+-        sched::ExpertCursor<kWorkspace, kLowLatency> expert;
++        sched::ExpertCursor<kWorkspace, kLowLatency, kRunBalance> expert;
+         uint32_t stage_idx = 0;
+         uint32_t pool_block_idx = 0;
+         uint32_t m_idx_in_block;
 @@ -1097,6 +1170,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
          const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
          const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
-
+ 
 +        const int64_t timer_combine_tile = timer.now();
          for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
              const uint32_t m_idx_in_block = push.m_idx_in_block;
@@ -1551,12 +1704,12 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
              asc_unlock(PIPE_MTE3, stage_idx);
          }
 +        timer.mark_dyn(mega_moe_timer::kDynCombineTile, timer_combine_tile);
-
+ 
          if (push.m_idx_in_block >= push.valid_m) {
              push.m_idx_in_block = core_idx;
 @@ -1149,11 +1224,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
              return;
-
+ 
          published_prefix = pool_block_end == num_routed_m_blocks ? ~uint64_t{0} : pool_block_end;
 +        const int64_t timer_combine = timer.now();
          asc_sync_data_barrier(DSB_DDR);
@@ -1564,20 +1717,11 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
              asc_store_dev(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx), (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()), published_prefix);
 +        timer.mark_dyn(mega_moe_timer::kDynCombine, timer_combine);
      };
-
+ 
 +    const int64_t timer_moe_loop = timer.now();
      comm::wait_until([&]() __aicore__ {
          const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
          const uint32_t prev_epi_done = epi.num_completed_gemms, prev_epi_m = epi.m_idx_in_block;
-@@ -1175,7 +1253,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
-         if (metadata_ready)
-             advance_combine_push();
-         // Return epilogue credits and submit sends before spending the remaining turn on reduction
--        if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
-+        if (not kLowLatency and not kConfig.load_balance and pull_finished and epi.m_idx_in_block == 0)
-             advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 2);
-         if constexpr (kLowLatency) {
-             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
 @@ -1187,6 +1265,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
          }
          return false;
@@ -1595,37 +1739,39 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
          if (epi.phase != sched::BlockPhase::kDone)
              advance_epilogue(true);
          return epi.phase == sched::BlockPhase::kDone;
-@@ -1207,13 +1286,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+@@ -1207,13 +1286,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
  // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
  template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
            uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
 -          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false>
 +          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t,
-+          bool kRMSNorm = false, bool kLoadBalance = false, bool kTimer = false>
++          bool kRMSNorm = false, bool kLoadBalance = false, bool kTimer = false, bool kRunBalance = kLoadBalance,
++          bool kBalanceDebug = false>
  __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                              const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                              layout::SymBuffer sym_buffer,
 -                                            __gm__ rmsnorm_type* rms_weight, float rms_eps) {
 +                                            __gm__ rmsnorm_type* rms_weight, float rms_eps,
 +                                            __gm__ int64_t* timer_data) {
++    static_assert(not kRunBalance or kLoadBalance, "kRunBalance requires a load_balance workspace");
      static constexpr layout::Workspace kWorkspace{
 -        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden}, kNumMaxProgressBlocks};
 +        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLoadBalance},
 +        kNumMaxProgressBlocks};
      constexpr auto& kConfig = kWorkspace.config;
      static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
-
-@@ -1229,6 +1311,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+ 
+@@ -1229,6 +1313,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
                    (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
-
+ 
      static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
 +    static_assert(not kLoadBalance or (kNumRanks > 1 and kNumRanks <= layout::kMaxBalanceRanks and
 +                                       kConfig.expert_slots <= layout::kNumMaxExperts / kNumRanks));
      asc_init();
      const uint32_t core_idx = static_cast<uint32_t>(block_idx);
-
-@@ -1238,23 +1322,59 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
-
+ 
+@@ -1238,23 +1324,62 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+ 
      // AIC clears controls while AIV finishes vector computation and output stores.
      if ASCEND_IS_AIC {
 -        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx);
@@ -1635,13 +1781,13 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +        timer.kernel_start();
 +        const int64_t timer_init = timer.now();
 +        timer.mark_fixed(mega_moe_timer::kSlotInit, timer_init);
-+        aic_gemm_pipeline<kWorkspace, kLowLatency, kTimer>(
++        aic_gemm_pipeline<kWorkspace, kLowLatency, kTimer, kRunBalance>(
 +            buffer, num_tokens, rank_idx, weights, core_idx, timer);
 +        timer.kernel_end();
 +        timer.flush();
          return;
      }
-
+ 
      // Partition tokens across AIVs
      const uint32_t subblock_idx = static_cast<uint32_t>(asc_get_sub_block_id());
      const uint32_t aiv_idx = 2 * core_idx + subblock_idx;
@@ -1651,17 +1797,19 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +    timer.kernel_start();
 +    const int64_t timer_init = timer.now();
 +    timer.mark_fixed(mega_moe_timer::kSlotInit, timer_init);
-
+ 
      // Launch metadata before initializing the later reduction state.
      alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
 +    uint64_t metadata_start = 0;
++    uint32_t has_replicas = 0;
 +    int64_t timer_prepare = 0;  // AIV0: start of balance preparation (or of build_metadata in plain mode)
      if (subblock_idx == 0) {
 +        const int64_t timer_input_prep = timer.now();
          copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
 -        notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
 -        wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-+        if constexpr (kLoadBalance) {
+-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
++        if constexpr (kRunBalance) {
 +            notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 +            wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 +        } else {
@@ -1670,53 +1818,62 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +        }
 +        timer.mark_fixed(mega_moe_timer::kSlotInputPrep, timer_input_prep);
 +        timer_prepare = timer.now();
-+        if constexpr (kLoadBalance) {
++        if constexpr (kRunBalance) {
 +            // Writes the balance phases (see mega_moe_timer_def.hpp) and the CROSS_RANK_SYNC slot
 +            // that the plain kernel spends on the metadata wait.
-+            comm::prepare_balance<kWorkspace, kTimer>(buffer, rank_idx, core_idx, num_tokens, ub_offsets, weights, timer);
++            has_replicas = comm::prepare_balance<kWorkspace, kTimer, kBalanceDebug>(buffer, rank_idx, core_idx, num_tokens, ub_offsets, weights, timer);
 +        }
 +        // Sampled after prepare_balance so the existing core0_metadata metric keeps its meaning
-+        if (kConfig.load_balance and core_idx == 0)
-+            metadata_start = comm::balance_now();
++        if constexpr (kRunBalance and kBalanceDebug) {
++            if (core_idx == 0)
++                metadata_start = comm::balance_now();
++        }
 +        const int64_t timer_metadata = timer.now();
-         asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
++        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kRunBalance>>(
              dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
-+        if constexpr (not kLoadBalance)
+-            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
++            core_idx, ub_offsets, cumulative_local_expert_recv_stats, has_replicas);
++        if constexpr (not kRunBalance)
 +            timer.mark_fixed(mega_moe_timer::kSlotCountTable, timer_metadata);
      }
-
+ 
      // Both AIVs own round-robin tokens and reduce as their producers finish
-@@ -1270,32 +1390,61 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+@@ -1270,32 +1395,74 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
      // AIV0: metadata and routed weights
      if (subblock_idx == 0) {
          notify<PIPE_V, PIPE_S>(kMetadataDone);
 +        const int64_t timer_metadata_wait = timer.now();
          wait<PIPE_V, PIPE_S>(kMetadataDone);
-+        if (kConfig.load_balance and core_idx == 0)
-+            comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceMetadataCycles,
-+                                                comm::balance_now() - metadata_start);
-+        if constexpr (kLoadBalance)
++        if constexpr (kRunBalance and kBalanceDebug) {
++            if (core_idx == 0)
++                comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceMetadataCycles,
++                                                    comm::balance_now() - metadata_start);
++        }
++        if constexpr (kRunBalance)
 +            // asc_vf_call only issues build_metadata, so in balance mode COUNT_TABLE spans the whole
 +            // metadata phase (balance preparation + dispatch metadata) up to the count table being ready
 +            timer.mark_fixed(mega_moe_timer::kSlotCountTable, timer_prepare);
 +        else
 +            timer.mark_cross_rank(timer_metadata_wait);
          const uint32_t num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
-
+ 
          // Publish this core's metadata completion to AIV1 via GM and AIC via event
          asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
          notify_intra_block<PIPE_S, 0>(kMetadataFull);
-
+ 
 -        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
 +        uint64_t weight_pipeline_start = 0;
-+        if (kConfig.load_balance and core_idx == 0)
-+            weight_pipeline_start = comm::balance_now();
-+        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer>(buffer, output, num_tokens, reduce, num_routed_m_blocks,
++        if constexpr (kRunBalance and kBalanceDebug) {
++            if (core_idx == 0)
++                weight_pipeline_start = comm::balance_now();
++        }
++        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer, kRunBalance>(buffer, output, num_tokens, reduce, num_routed_m_blocks,
 +                                                                             weights, rank_idx, core_idx, rms_weight, rms_eps, timer);
-+        if (kConfig.load_balance and core_idx == 0)
-+            comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceWeightPipelineCycles,
-+                                                comm::balance_now() - weight_pipeline_start);
++        if constexpr (kRunBalance and kBalanceDebug) {
++            if (core_idx == 0)
++                comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceWeightPipelineCycles,
++                                                    comm::balance_now() - weight_pipeline_start);
++        }
          if constexpr (kLowLatency) {
              if constexpr (not kRMSNorm)
                  notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
@@ -1724,24 +1881,31 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
          }
 -        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
 +        uint64_t combine_start = 0;
-+        if (kConfig.load_balance and core_idx == 0)
-+            combine_start = comm::balance_now();
++        if constexpr (kRunBalance and kBalanceDebug) {
++            if (core_idx == 0)
++                combine_start = comm::balance_now();
++        }
 +        combine_reduce<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps, timer);
-+        if (kConfig.load_balance and core_idx == 0) {
-+            comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceCombineCycles,
-+                                                comm::balance_now() - combine_start);
-+            comm::finalize_balance_metrics<kWorkspace>(buffer, rank_idx);
++        if constexpr (kRunBalance and kBalanceDebug) {
++            if (core_idx == 0) {
++                comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceCombineCycles,
++                                                    comm::balance_now() - combine_start);
++                if (has_replicas)
++                    comm::finalize_balance_metrics<kWorkspace>(buffer, rank_idx);
++                else
++                    asc_sync_data_barrier(DSB_DDR);
++            }
 +        }
          if constexpr (kLowLatency)
              asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
      } else {
          // AIV1: epilogue, communication, and early reduction
 -        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
-+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer);
++        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer, kRunBalance>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer);
      }
      // Handoff read retirement without waiting for the final output stores.
      asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
-
+ 
      // Drain this AIV's output stores independently of AIC cleanup.
 +    const int64_t timer_tail = timer.now();
      notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -1750,11 +1914,11 @@ index f9f2847d9581c5364c36b735cd4963107bb276fd..21f5d266f171f5b63602936124fe1c2f
 +    timer.kernel_end();
 +    timer.flush();
  }
-
+ 
  } // namespace deep_gemm::mega_moe
 diff --git a/deep_gemm/include/deep_gemm/mega_moe_timer_def.hpp b/deep_gemm/include/deep_gemm/mega_moe_timer_def.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..9886861ae42b582a34936f407c3e2e2c937ad4f2
+index 0000000..9886861
 --- /dev/null
 +++ b/deep_gemm/include/deep_gemm/mega_moe_timer_def.hpp
 @@ -0,0 +1,152 @@
@@ -1912,7 +2076,7 @@ index 0000000000000000000000000000000000000000..9886861ae42b582a34936f407c3e2e2c
 +}  // namespace deep_gemm::mega_moe::mega_moe_timer
 diff --git a/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp b/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b6f99dbce9224eb9b0366da1496d046d93a5c95c
+index 0000000..b6f99db
 --- /dev/null
 +++ b/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp
 @@ -0,0 +1,238 @@
@@ -2155,21 +2319,30 @@ index 0000000000000000000000000000000000000000..b6f99dbce9224eb9b0366da1496d046d
 +
 +}  // namespace deep_gemm::mega_moe
 diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp b/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp
-index 234dc03af2f030028850e0769fcf3e424d50bfa4..42660746069c6d1097880c20e1942111770a4d94 100644
+index 234dc03..1af08fc 100644
 --- a/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp
+@@ -13,7 +13,7 @@ struct LinearTaskState {
+ };
+ 
+ // Map logical M-blocks to nonempty local experts
+-template <const auto& kWorkspace, bool kLowLatency>
++template <const auto& kWorkspace, bool kLowLatency, bool kRunBalance = kWorkspace.config.load_balance>
+ struct ExpertCursor {
+     uint32_t pool_block_end = 0;  // Exclusive M-block end
+     uint32_t local_expert_idx = ~uint32_t{0};  // First increment wraps to expert 0
 @@ -24,7 +24,7 @@ struct ExpertCursor {
      // Return valid rows and optionally write the expert-relative M start
      __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr, bool check_metadata = false) {
          constexpr auto& kConfig = kWorkspace.config;
 -        constexpr uint32_t kNumLocalExperts = kConfig.num_experts / kConfig.num_ranks;
-+        constexpr uint32_t kNumLocalExperts = kConfig.expert_slots;
++        constexpr uint32_t kNumLocalExperts = kRunBalance ? kConfig.expert_slots : kConfig.experts_per_rank;
          while (pool_block_idx >= pool_block_end) {
              const uint32_t next_expert = local_expert_idx + 1u;
              // Zero means pending when checking metadata; real M-blocks always have valid rows.
 diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_moe_balance.hpp b/deep_gemm/include/deep_gemm/scheduler/mega_moe_balance.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca97c4a216f76f22f4277f66d5125d2654ee3328
+index 0000000..ca97c4a
 --- /dev/null
 +++ b/deep_gemm/include/deep_gemm/scheduler/mega_moe_balance.hpp
 @@ -0,0 +1,229 @@
@@ -2403,7 +2576,7 @@ index 0000000000000000000000000000000000000000..ca97c4a216f76f22f4277f66d5125d26
 +
 +} // namespace deep_gemm::mega_moe::balance
 diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
-index 8deb17915b564bf851ca872576dcfaeaf069a06c..cf4ae7d55b2f1948a12b6062fd80ee2676b6d7e8 100644
+index 8deb179..cf4ae7d 100644
 --- a/deep_gemm/mega/__init__.py
 +++ b/deep_gemm/mega/__init__.py
 @@ -3,3 +3,4 @@ from .inference import (
@@ -2412,7 +2585,7 @@ index 8deb17915b564bf851ca872576dcfaeaf069a06c..cf4ae7d55b2f1948a12b6062fd80ee26
  )
 +from .timer import TIMER_REGION_BYTES, TIMER_REGION_SLOTS, allocate_timer, timer_bytes
 diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
-index e437f6775aa20945192dc646add86d5805f05449..dfb90de4f8757a086df2635221802ea3d38de2e2 100644
+index e437f67..f684f27 100644
 --- a/deep_gemm/mega/inference.py
 +++ b/deep_gemm/mega/inference.py
 @@ -17,6 +17,8 @@ class SymmBuffer:
@@ -2438,7 +2611,7 @@ index e437f6775aa20945192dc646add86d5805f05449..dfb90de4f8757a086df2635221802ea3
          self.mma_type = mma_type
          self.activation = activation
 +        self.load_balance = load_balance
-
+ 
          num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
              group.size(), num_experts, num_max_tokens_per_rank, num_topk,
 -            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
@@ -2461,7 +2634,7 @@ index e437f6775aa20945192dc646add86d5805f05449..dfb90de4f8757a086df2635221802ea3
 @@ -80,6 +85,13 @@ class SymmBuffer:
      def expert_recv_count(self) -> torch.Tensor:
          return self._expert_recv_count
-
+ 
 +    @property
 +    def balance_metrics(self):
 +        return _C.get_mega_moe_balance_metrics(
@@ -2472,18 +2645,23 @@ index e437f6775aa20945192dc646add86d5805f05449..dfb90de4f8757a086df2635221802ea3
      @property
      def num_bytes(self) -> int:
          return self.buffer.nbytes
-@@ -172,11 +184,17 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+@@ -172,11 +184,22 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                       fast_math: bool = True,
                       rms_weight: torch.Tensor | None = None,
                       *, rms_eps: float | None = None,
 -                     low_latency: bool | None = None) -> None:
 +                     low_latency: bool | None = None,
-+                     timer: torch.Tensor | None = None) -> None:
++                     timer: torch.Tensor | None = None,
++                     load_balance: bool | None = None) -> None:
      """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
-
+ 
      If `low_latency` is specified, all ranks in the group must pass the same value;
      `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
 +    Kernel selection is independent of `sym_buffer.load_balance`. Leave `low_latency` unset for automatic selection.
++
++    If `load_balance` is specified, all ranks in the group must pass the same value;
++    `load_balance=False` on a `sym_buffer.load_balance=True` buffer runs the plain kernel path over
++    the same symmetric workspace without load-balancing overhead. Leave unset to follow `sym_buffer.load_balance`.
 +
 +    Pass `timer` to record a CANN-layout-compatible pipeline trace: a contiguous int64 tensor of
 +    `deep_gemm.mega.timer.TIMER_REGION_SLOTS` elements on the output device, kept alive until the
@@ -2491,16 +2669,16 @@ index e437f6775aa20945192dc646add86d5805f05449..dfb90de4f8757a086df2635221802ea3
      """
      assert sym_buffer.buffer is not None and sym_buffer.handle is not None
      _C.fp8_fp4_mega_moe(
-@@ -192,5 +210,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+@@ -192,5 +215,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
          recipe,
          activation, activation_clamp,
          fast_math,
 -        rms_weight, rms_eps, low_latency
-+        rms_weight, rms_eps, low_latency, timer
++        rms_weight, rms_eps, low_latency, timer, load_balance
      )
 diff --git a/deep_gemm/mega/timer.py b/deep_gemm/mega/timer.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..812052a6262cb2c3ba884fc89cbab95ab7e4bf62
+index 0000000..812052a
 --- /dev/null
 +++ b/deep_gemm/mega/timer.py
 @@ -0,0 +1,21 @@
@@ -2526,7 +2704,7 @@ index 0000000000000000000000000000000000000000..812052a6262cb2c3ba884fc89cbab95a
 +    """Host snapshot of a finished timer region, ready to be written as timer_tail.bin."""
 +    return timer.detach().cpu().contiguous().numpy().tobytes()
 diff --git a/tests/test_mega_moe.py b/tests/test_mega_moe.py
-index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede0216477d31 100644
+index 5008308..4f4f3b2 100644
 --- a/tests/test_mega_moe.py
 +++ b/tests/test_mega_moe.py
 @@ -30,7 +30,9 @@ def check_output(output, combined, rms_weight=None, rms_eps=None):
@@ -2536,8 +2714,8 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
 +    max_abs_error = (actual - ref).abs().max().item() if output.numel() else 0.0
      assert max_token_diff < REFERENCE_DIFF_THRESHOLD, f'per-token output: max_diff={max_token_diff:.2e}'
 +    return diff, max_token_diff, max_abs_error
-
-
+ 
+ 
  def make_npu_fp8(shape: tuple[int, ...], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
 @@ -56,11 +58,27 @@ def make_topk(num_tokens: int,
                seed: int,
@@ -2600,7 +2778,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
          buffer.topk_idx[:num_tokens].copy_(self.topk_idx)
          buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
          self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
-
+ 
 -    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
 +    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, buffer=None):
          out = self.y if out is None else out
@@ -2613,8 +2791,8 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
              cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
 @@ -232,11 +253,12 @@ def check_rms_api(case):
              raise AssertionError(f'Expected RuntimeError for invalid {name}')
-
-
+ 
+ 
 -def check_correctness(case, num_runs, low_latency=None):
 +def check_correctness(case, num_runs, low_latency=None, home_buffer=None):
      buffer = case.buffer
@@ -2645,7 +2823,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
 -            references[seed_offset] = output.view(torch.int16).clone(), recv_counts
 +            reference_output = reference if home_buffer is not None else output
 +            references[seed_offset] = reference_output.clone(), recv_counts
-
+ 
 -        expected_bits, recv_counts = references[seed_offset]
 +        expected, recv_counts = references[seed_offset]
          expected_stats += recv_counts
@@ -2656,7 +2834,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
 +        else:
 +            assert torch.equal(output.view(torch.int16), expected.view(torch.int16)), f'output differs in run {run_idx + 1}'
          assert torch.equal(stats, expected_stats), 'cumulative expert counts differ'
-
+ 
 -
 -def benchmark(case, skip_baseline_timing=False, low_latency=None):
 -    profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
@@ -2731,8 +2909,8 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
 -            f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 +            f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}{rank_load_tag} | '
 +            f'Warmup {num_warmups} | Samples {num_tests}')
-
-
+ 
+ 
  def test(local_rank, args):
 @@ -333,13 +403,13 @@ def test(local_rank, args):
          (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -2741,7 +2919,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
 -            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared)[0]
 +            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared, args.load_balance)[0]
          return num_bytes, capacity, experts, topk, shared
-
+ 
      # In the Cartesian test matrix, break aligned-size ties by every progress-capacity dimension
      (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
      base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
@@ -2768,7 +2946,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
 -                hidden, intermediate_hidden, num_shared_experts=shared, base=base)
 +                hidden, intermediate_hidden, num_shared_experts=shared, base=base, load_balance=args.load_balance)
              case.create_inputs(num_tokens)
-
+ 
          try:
 @@ -367,6 +442,8 @@ def test(local_rank, args):
                      case.run_fused(low_latency=args.low_latency)
@@ -2808,7 +2986,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
              # DeepEP allocates via ACL, which cannot reclaim PyTorch's cached memory
 @@ -419,11 +501,16 @@ if __name__ == '__main__':
      parser.add_argument('--out-dtype', choices=('bfloat16', 'float32'), default='bfloat16')
-
+ 
      # Test settings
 -    parser.add_argument('--routing', choices=['uniform', 'skew'], default='uniform',
 -                        help='routing distribution: uniform (default) or skew')
@@ -2828,7 +3006,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
 @@ -433,7 +520,8 @@ if __name__ == '__main__':
      if args.rms_norm and args.rms_eps is None:
          parser.error('--rms-eps is required when --rms-norm=1')
-
+ 
 -    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
 +    args.skip_correctness |= args.num_correctness_tests == 0 or (
 +        (args.skip_baseline or args.num_processes == 1) and not (args.rms_norm or args.load_balance))
@@ -2837,7 +3015,7 @@ index 50083080300a35f1275729afb539529f6d8f2796..4f4f3b2ee8b044e741d6ca31a13ede02
      assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \
 diff --git a/tests/test_mega_moe_balance.cpp b/tests/test_mega_moe_balance.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e9ebc830c46a888750c5b47c1f046768027587d
+index 0000000..1e9ebc8
 --- /dev/null
 +++ b/tests/test_mega_moe_balance.cpp
 @@ -0,0 +1,367 @@
@@ -3210,7 +3388,7 @@ index 0000000000000000000000000000000000000000..1e9ebc830c46a888750c5b47c1f04676
 +}
 diff --git a/tests/test_mega_moe_dataset.py b/tests/test_mega_moe_dataset.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8d6fe77b3b622cd559c310f7ae8080dccdcef14b
+index 0000000..8d6fe77
 --- /dev/null
 +++ b/tests/test_mega_moe_dataset.py
 @@ -0,0 +1,264 @@
@@ -3480,7 +3658,7 @@ index 0000000000000000000000000000000000000000..8d6fe77b3b622cd559c310f7ae8080dc
 +    torch.multiprocessing.spawn(test, args=(args,), nprocs=args.num_processes)
 diff --git a/tests/test_mega_moe_timer.py b/tests/test_mega_moe_timer.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..157b4aae8e1b31410384832c88ecfc68106bb193
+index 0000000..157b4aa
 --- /dev/null
 +++ b/tests/test_mega_moe_timer.py
 @@ -0,0 +1,198 @@
