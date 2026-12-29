@@ -1,5 +1,5 @@
 diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
-index 4c0fe01..a579dbd 100644
+index 883ae1c..67d74d9 100644
 --- a/csrc/apis/mega_moe.hpp
 +++ b/csrc/apis/mega_moe.hpp
 @@ -27,10 +27,17 @@ namespace py = pybind11;
@@ -50,20 +50,22 @@ index 4c0fe01..a579dbd 100644
          const layout::Workspace workspace{config, num_max_progress_blocks};
          DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                         "The view requires more progress blocks than its base reserves");
-@@ -87,10 +97,10 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
+@@ -87,10 +97,12 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
  static auto get_symm_buffer_size_for_mega_moe(
      uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
      uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
 -    const std::string& activation, uint32_t num_shared_experts = 0) {
 +    const std::string& activation, uint32_t num_shared_experts = 0, bool load_balance = false) {
-     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
+     DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp8xfp8") and activation == "swiglu");
++    DJ_HOST_ASSERT(not load_balance or mma_type == "fp8xfp4",
++                   "MegaMoE load_balance currently supports only fp8xfp4");
      const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
 -                                         hidden, intermediate_hidden, num_shared_experts);
 +                                         hidden, intermediate_hidden, num_shared_experts, load_balance);
      auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
          const auto workspace = handle.get_workspace(config);
          const auto& buffer = handle.buffer;
-@@ -140,6 +150,21 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
+@@ -141,6 +153,21 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
      return {static_cast<const uint8_t*>(weights.data_ptr()), static_cast<const int16_t*>(weights_sf.data_ptr())};
  }
  
@@ -85,7 +87,7 @@ index 4c0fe01..a579dbd 100644
  static void fp8_fp4_mega_moe(
      const torch::Tensor& y,
      const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
-@@ -158,7 +183,9 @@ static void fp8_fp4_mega_moe(
+@@ -159,7 +186,9 @@ static void fp8_fp4_mega_moe(
      const bool& fast_math,
      const std::optional<torch::Tensor>& rms_weight,
      const std::optional<float>& rms_eps,
@@ -96,7 +98,7 @@ index 4c0fe01..a579dbd 100644
  ) {
      // Config checks
      const auto [rm, rn, rk] = recipe;
-@@ -169,7 +196,8 @@ static void fp8_fp4_mega_moe(
+@@ -170,7 +199,8 @@ static void fp8_fp4_mega_moe(
      const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
      // Use the registered layout dimensions, then validate tensors against them
      const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
@@ -106,7 +108,7 @@ index 4c0fe01..a579dbd 100644
      const auto& sym_buffer = handle.buffer;
      DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
      DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
-@@ -216,6 +244,18 @@ static void fp8_fp4_mega_moe(
+@@ -218,6 +248,18 @@ static void fp8_fp4_mega_moe(
      // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
      const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
      DJ_HOST_ASSERT(activation_clamp >= 0);
@@ -125,21 +127,23 @@ index 4c0fe01..a579dbd 100644
      launch_mega_moe({
          .workspace = workspace,
          .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
-@@ -228,6 +268,8 @@ static void fp8_fp4_mega_moe(
-         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
+@@ -231,6 +273,8 @@ static void fp8_fp4_mega_moe(
          .rms_eps = rms_eps.value_or(0.0f),
          .low_latency = low_latency,
+         .routed_fp8 = routed_fp8,
 +        .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
 +        .load_balance = load_balance,
      });
  }
  
-@@ -236,17 +278,17 @@ static void compile_mega_moe_offline(
-     uint32_t num_topk, uint32_t hidden, uint32_t intermediate_hidden,
+@@ -240,17 +284,19 @@ static void compile_mega_moe_offline(
      uint32_t num_shared_experts, bool y_is_fp32, bool has_rms_weight,
      const std::optional<bool>& low_latency,
--    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0) {
-+    uint32_t base_num_experts = 0, uint32_t base_num_topk = 0, bool load_balance = false) {
+     uint32_t base_num_experts = 0, uint32_t base_num_topk = 0,
+-    bool routed_fp8 = false) {
++    bool routed_fp8 = false, bool load_balance = false) {
++    DJ_HOST_ASSERT(not (routed_fp8 and load_balance),
++                   "MegaMoE load_balance currently supports only fp8xfp4");
      DJ_HOST_ASSERT(runtime->get_dry_run(), "compile_mega_moe_offline requires dry_run=True");
      DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
      const auto workspace = [&]() -> layout::Workspace {
@@ -155,7 +159,7 @@ index 4c0fe01..a579dbd 100644
              return layout::Workspace{raw_ws.config, base_ws.num_max_progress_blocks};
          }
          return raw_ws;
-@@ -271,14 +313,19 @@ static void compile_mega_moe_offline(
+@@ -276,14 +322,19 @@ static void compile_mega_moe_offline(
  static void register_apis(py::module_& m) {
      m.attr("_mega_moe_block_n") = layout::BLOCK_N;
      py::class_<SymmBuffer>(m, "SymmBuffer")
@@ -178,7 +182,7 @@ index 4c0fe01..a579dbd 100644
      m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
            py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
            py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
-@@ -287,13 +334,14 @@ static void register_apis(py::module_& m) {
+@@ -292,14 +343,15 @@ static void register_apis(py::module_& m) {
            py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
            py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
            py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
@@ -190,13 +194,14 @@ index 4c0fe01..a579dbd 100644
            py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"),
            py::arg("num_shared_experts") = 0, py::arg("y_is_fp32") = false,
            py::arg("has_rms_weight") = false, py::arg("low_latency") = py::none(),
--          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0);
-+          py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0, py::arg("load_balance") = false);
+           py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0,
+-          py::arg("routed_fp8") = false);
++          py::arg("routed_fp8") = false, py::arg("load_balance") = false);
  }
  
  } // namespace deep_gemm::mega_moe
 diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
-index d4db1bb..fc1610e 100644
+index 776288f..61914b2 100644
 --- a/csrc/jit_kernels/mega_moe.hpp
 +++ b/csrc/jit_kernels/mega_moe.hpp
 @@ -1,8 +1,12 @@
@@ -212,10 +217,10 @@ index d4db1bb..fc1610e 100644
  
  #include "../jit/jit.hpp"
  
-@@ -20,11 +24,22 @@ struct MegaMoEArgs {
-     void* rms_weight;
+@@ -21,11 +25,24 @@ struct MegaMoEArgs {
      float rms_eps;
      std::optional<bool> low_latency;
+     bool routed_fp8 = false;
 +    // Optional CANN-layout-compatible timer region; nullptr selects the no-timer specialization.
 +    int64_t* timer = nullptr;
 +    // Optional per-call override; false bypasses load balancing on a load_balance=True workspace.
@@ -228,6 +233,8 @@ index d4db1bb..fc1610e 100644
 +    const bool run_balance = args.load_balance.value_or(config.load_balance);
 +    DJ_HOST_ASSERT(not run_balance or config.load_balance,
 +                   "load_balance=True requires a SymmBuffer allocated with load_balance=True");
++    DJ_HOST_ASSERT(not (args.routed_fp8 and config.load_balance),
++                   "MegaMoE load_balance currently supports only fp8xfp4");
 +    const bool balance_debug = run_balance and []() {
 +        const char* env = std::getenv("DG_MEGA_MOE_BALANCE_DEBUG");
 +        return env != nullptr and std::string_view(env) == "1";
@@ -235,26 +242,26 @@ index d4db1bb..fc1610e 100644
      const auto num_local_experts = config.num_experts / config.num_ranks;
      bool is_low_latency = false;
      if (args.low_latency.has_value()) {
-@@ -43,7 +58,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
+@@ -44,7 +61,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
  #include <deep_gemm/mega_moe.hpp>
  
  static void __instantiate() {{
--    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 +    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<
-+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
  }}
  
  )",
-@@ -51,7 +67,7 @@ static void __instantiate() {{
+@@ -52,7 +70,7 @@ static void __instantiate() {{
          config.num_topk, config.hidden, config.intermediate_hidden,
          is_low_latency, workspace.num_max_progress_blocks,
          args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
--        args.rms_weight != nullptr);
-+        args.rms_weight != nullptr, config.load_balance, args.timer != nullptr, run_balance, balance_debug);
+-        args.rms_weight != nullptr, args.routed_fp8);
++        args.rms_weight != nullptr, args.routed_fp8, config.load_balance, args.timer != nullptr, run_balance, balance_debug);
      if (runtime->get_dry_run()) {
-         jit->compile_without_load("mega_moe", code);
+         jit->compile_without_load("mega_moe", code, {}, projection_cache_only);
          return;
-@@ -61,7 +77,7 @@ static void __instantiate() {{
+@@ -62,7 +80,7 @@ static void __instantiate() {{
      const auto stream = get_current_npu_stream();
      jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                  args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
@@ -1322,7 +1329,7 @@ index 464fac8..e44cc7a 100644
  
      constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
 diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
-index f9f2847..3fc41b7 100644
+index 31639bc..a630d45 100644
 --- a/deep_gemm/include/deep_gemm/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
 @@ -2,9 +2,11 @@
@@ -1463,8 +1470,8 @@ index f9f2847..3fc41b7 100644
  }
  
  // AIC: shared and routed GEMMs
--template <const auto& kWorkspace, bool kLowLatency>
-+template <const auto& kWorkspace, bool kLowLatency, bool kTimer = false, bool kRunBalance = kWorkspace.config.load_balance>
+-template <const auto& kWorkspace, bool kLowLatency, bool kRoutedFP8>
++template <const auto& kWorkspace, bool kLowLatency, bool kRoutedFP8 = false, bool kTimer = false, bool kRunBalance = kWorkspace.config.load_balance>
  __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
 -                                         const layout::Weights& weights, uint32_t core_idx) {
 +                                         const layout::Weights& weights, uint32_t core_idx,
@@ -1524,7 +1531,7 @@ index f9f2847..3fc41b7 100644
 -        const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
  
          // Hand L1B over to AIV0 after shared tasks
-         if (not is_shared and not routed_l1b_initialized) {
+         if (not is_shared and not kRoutedFP8 and not routed_l1b_initialized) {
 @@ -606,11 +652,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                  }
  
@@ -1542,10 +1549,10 @@ index f9f2847..3fc41b7 100644
 +                }
  
                  // Load activations and scales
-                 if (not is_shared)
+                 if (not is_shared and not kRoutedFP8)
 @@ -639,6 +690,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                  wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
-                 if (not is_shared)
+                 if (not is_shared and not kRoutedFP8)
                      wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
 +                // CANN Seg semantics: the cross-rank/L1 waits above stay outside the compute bar.
 +                timer.seg_begin();
@@ -1739,14 +1746,15 @@ index f9f2847..3fc41b7 100644
          if (epi.phase != sched::BlockPhase::kDone)
              advance_epilogue(true);
          return epi.phase == sched::BlockPhase::kDone;
-@@ -1207,13 +1286,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+@@ -1207,14 +1286,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
  // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
  template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
            uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
--          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false>
+-          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
+-          bool kRoutedFP8 = false>
 +          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t,
-+          bool kRMSNorm = false, bool kLoadBalance = false, bool kTimer = false, bool kRunBalance = kLoadBalance,
-+          bool kBalanceDebug = false>
++          bool kRMSNorm = false, bool kRoutedFP8 = false, bool kLoadBalance = false, bool kTimer = false,
++          bool kRunBalance = kLoadBalance, bool kBalanceDebug = false>
  __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                              const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                              layout::SymBuffer sym_buffer,
@@ -1754,6 +1762,7 @@ index f9f2847..3fc41b7 100644
 +                                            __gm__ rmsnorm_type* rms_weight, float rms_eps,
 +                                            __gm__ int64_t* timer_data) {
 +    static_assert(not kRunBalance or kLoadBalance, "kRunBalance requires a load_balance workspace");
++    static_assert(not (kRoutedFP8 and kLoadBalance), "MegaMoE load_balance currently supports only fp8xfp4");
      static constexpr layout::Workspace kWorkspace{
 -        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden}, kNumMaxProgressBlocks};
 +        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLoadBalance},
@@ -1761,7 +1770,7 @@ index f9f2847..3fc41b7 100644
      constexpr auto& kConfig = kWorkspace.config;
      static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
  
-@@ -1229,6 +1313,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+@@ -1230,6 +1314,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
                    (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
  
      static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
@@ -1770,18 +1779,18 @@ index f9f2847..3fc41b7 100644
      asc_init();
      const uint32_t core_idx = static_cast<uint32_t>(block_idx);
  
-@@ -1238,23 +1324,62 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+@@ -1239,23 +1325,62 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
  
      // AIC clears controls while AIV finishes vector computation and output stores.
      if ASCEND_IS_AIC {
--        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx);
+-        aic_gemm_pipeline<kWorkspace, kLowLatency, kRoutedFP8>(buffer, num_tokens, rank_idx, weights, core_idx);
 +        PipelineTimer<kTimer> timer(timer_data, 3 * core_idx);
 +        timer.init(mega_moe_timer::kRoleAic, kNumAICores, kNumAIVs,
 +                   kConfig.num_ranks, kConfig.num_experts / kConfig.num_ranks, rank_idx);
 +        timer.kernel_start();
 +        const int64_t timer_init = timer.now();
 +        timer.mark_fixed(mega_moe_timer::kSlotInit, timer_init);
-+        aic_gemm_pipeline<kWorkspace, kLowLatency, kTimer, kRunBalance>(
++        aic_gemm_pipeline<kWorkspace, kLowLatency, kRoutedFP8, kTimer, kRunBalance>(
 +            buffer, num_tokens, rank_idx, weights, core_idx, timer);
 +        timer.kernel_end();
 +        timer.flush();
@@ -1838,7 +1847,7 @@ index f9f2847..3fc41b7 100644
      }
  
      // Both AIVs own round-robin tokens and reduce as their producers finish
-@@ -1270,32 +1395,74 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+@@ -1271,33 +1396,77 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
      // AIV0: metadata and routed weights
      if (subblock_idx == 0) {
          notify<PIPE_V, PIPE_S>(kMetadataDone);
@@ -1861,18 +1870,22 @@ index f9f2847..3fc41b7 100644
          asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
          notify_intra_block<PIPE_S, 0>(kMetadataFull);
  
--        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
-+        uint64_t weight_pipeline_start = 0;
-+        if constexpr (kRunBalance and kBalanceDebug) {
-+            if (core_idx == 0)
-+                weight_pipeline_start = comm::balance_now();
-+        }
-+        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer, kRunBalance>(buffer, output, num_tokens, reduce, num_routed_m_blocks,
-+                                                                             weights, rank_idx, core_idx, rms_weight, rms_eps, timer);
-+        if constexpr (kRunBalance and kBalanceDebug) {
-+            if (core_idx == 0)
-+                comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceWeightPipelineCycles,
-+                                                    comm::balance_now() - weight_pipeline_start);
+-        if constexpr (not kRoutedFP8)
+-            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
++        if constexpr (not kRoutedFP8) {
++            uint64_t weight_pipeline_start = 0;
++            if constexpr (kRunBalance and kBalanceDebug) {
++                if (core_idx == 0)
++                    weight_pipeline_start = comm::balance_now();
++            }
++            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer, kRunBalance>(
++                buffer, output, num_tokens, reduce, num_routed_m_blocks,
++                weights, rank_idx, core_idx, rms_weight, rms_eps, timer);
++            if constexpr (kRunBalance and kBalanceDebug) {
++                if (core_idx == 0)
++                    comm::balance_metric_set<kWorkspace>(buffer, layout::kBalanceWeightPipelineCycles,
++                                                        comm::balance_now() - weight_pipeline_start);
++            }
 +        }
          if constexpr (kLowLatency) {
              if constexpr (not kRMSNorm)
@@ -2585,7 +2598,7 @@ index 8deb179..cf4ae7d 100644
  )
 +from .timer import TIMER_REGION_BYTES, TIMER_REGION_SLOTS, allocate_timer, timer_bytes
 diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
-index e437f67..f684f27 100644
+index 594c6e9..8e65aff 100644
 --- a/deep_gemm/mega/inference.py
 +++ b/deep_gemm/mega/inference.py
 @@ -17,6 +17,8 @@ class SymmBuffer:
@@ -2597,16 +2610,18 @@ index e437f67..f684f27 100644
      Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
      Views become invalid when the last owner releases its lease, even if the views are retained
      """
-@@ -28,7 +30,7 @@ class SymmBuffer:
+@@ -28,8 +30,9 @@ class SymmBuffer:
                   num_shared_experts: int = 0,
                   mma_type: str = 'fp8xfp4',
                   activation: str = 'swiglu',
 -                 base: 'SymmBuffer | None' = None):
 +                 base: 'SymmBuffer | None' = None, *, load_balance: bool = False):
-         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
+         assert mma_type in ('fp8xfp4', 'fp8xfp8'), f'Unsupported MegaMoE MMA type: {mma_type}'
++        assert not (load_balance and mma_type != 'fp8xfp4'), 'MegaMoE load_balance currently supports only fp8xfp4'
          assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
          self.group = group
-@@ -40,19 +42,22 @@ class SymmBuffer:
+         self.num_experts = num_experts
+@@ -40,19 +43,22 @@ class SymmBuffer:
          self.num_shared_experts = num_shared_experts
          self.mma_type = mma_type
          self.activation = activation
@@ -2631,7 +2646,7 @@ index e437f67..f684f27 100644
              assert num_bytes <= base.buffer.nbytes, f'Requires {num_bytes} bytes, but the base buffer has {base.buffer.nbytes}'
              # Shared scratch must be used in order, with inputs refilled for each layout
              self.buffer = base.buffer
-@@ -80,6 +85,13 @@ class SymmBuffer:
+@@ -80,6 +86,13 @@ class SymmBuffer:
      def expert_recv_count(self) -> torch.Tensor:
          return self._expert_recv_count
  
@@ -2645,7 +2660,7 @@ index e437f67..f684f27 100644
      @property
      def num_bytes(self) -> int:
          return self.buffer.nbytes
-@@ -172,11 +184,22 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+@@ -172,11 +185,22 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                       fast_math: bool = True,
                       rms_weight: torch.Tensor | None = None,
                       *, rms_eps: float | None = None,
@@ -2668,8 +2683,8 @@ index e437f67..f684f27 100644
 +    stream completes. `None` (the default) selects the no-timer kernel specialization.
      """
      assert sym_buffer.buffer is not None and sym_buffer.handle is not None
-     _C.fp8_fp4_mega_moe(
-@@ -192,5 +215,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+     expected_dtype = torch.float8_e4m3fn if sym_buffer.mma_type == 'fp8xfp8' else torch.int8
+@@ -194,5 +218,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
          recipe,
          activation, activation_clamp,
          fast_math,
