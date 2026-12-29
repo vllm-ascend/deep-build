@@ -47,6 +47,33 @@ AUDITWHEEL_EXCLUDES = (
 )
 
 
+SUPPORTED_ARCHES = ("aarch64", "x86_64")
+
+
+def host_arch() -> str:
+    """Return the validated host CPU architecture (``aarch64`` or ``x86_64``)."""
+    arch = platform.machine()
+    if arch not in SUPPORTED_ARCHES:
+        raise RuntimeError(f"Unsupported host architecture {arch!r}; expected one of {SUPPORTED_ARCHES}")
+    return arch
+
+
+def cann_arch_dir(arch: str | None = None) -> str:
+    """Return the CANN per-architecture subdirectory name (e.g. ``x86_64-linux``)."""
+    return f"{arch or host_arch()}-linux"
+
+
+def manylinux_plat(manifest: dict, arch: str | None = None) -> str:
+    """Return the configured manylinux platform tag for *arch*."""
+    resolved_arch = arch or host_arch()
+    target = manifest["target"]
+    plats = target.get("manylinux_plats") or {}
+    if resolved_arch in plats:
+        return str(plats[resolved_arch])
+    major, minor = target["max_glibc"].split(".")[:2]
+    return f"manylinux_{major}_{minor}_{resolved_arch}"
+
+
 def load_manifest(path: Path = MANIFEST_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -299,12 +326,13 @@ def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None =
 
 
 def detect_default_plat() -> str:
-    """Detect manylinux platform matching the build container's glibc version."""
+    """Detect manylinux platform matching the build container's glibc version and CPU arch."""
+    arch = host_arch()
     out = subprocess.check_output(["ldd", "--version"], text=True).splitlines()[0]
     m = re.search(r"(\d+)\.(\d+)\s*$", out)
     if m:
-        return f"manylinux_{m.group(1)}_{m.group(2)}_aarch64"
-    return "manylinux_2_35_aarch64"
+        return f"manylinux_{m.group(1)}_{m.group(2)}_{arch}"
+    return f"manylinux_2_35_{arch}"
 
 
 def strip_absolute_rpaths(wheel_path: Path) -> Path:
@@ -353,7 +381,7 @@ def repair_wheel(wheel_path: Path, out_dir: Path, *, plat: str = "auto") -> Path
         str(Path(torch.__file__).resolve().parent / "lib"),
         str(Path(torch_npu.__file__).resolve().parent / "lib"),
         str(cann / "lib64"),
-        str(cann / "aarch64-linux" / "lib64"),
+        str(cann / cann_arch_dir() / "lib64"),
     ]
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ":".join([*extra_ld, env.get("LD_LIBRARY_PATH", "")]).rstrip(":")

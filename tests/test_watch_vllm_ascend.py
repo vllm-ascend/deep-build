@@ -159,6 +159,25 @@ def test_is_compatible_wheel_validates_python_abi_and_platform() -> None:
         dist_name="deep_gemm_ascend",
         version=ver,
     )
+    # x86_64 wheels validate cleanly when arch="x86_64" and reject aarch64 wheels.
+    assert watcher.is_compatible_wheel(
+        f"deep_gemm_ascend-{ver}-cp312-cp312-manylinux_2_35_x86_64.whl",
+        dist_name="deep_gemm_ascend",
+        version=ver,
+        arch="x86_64",
+    )
+    assert watcher.is_compatible_wheel(
+        f"flash_mla_ascend-{ver}-py3-none-manylinux_2_34_x86_64.manylinux_2_35_x86_64.whl",
+        dist_name="flash_mla_ascend",
+        version=ver,
+        arch="x86_64",
+    )
+    assert not watcher.is_compatible_wheel(
+        f"deep_gemm_ascend-{ver}-cp312-cp312-manylinux_2_35_aarch64.whl",
+        dist_name="deep_gemm_ascend",
+        version=ver,
+        arch="x86_64",
+    )
     # Reject invalid tag tuple combinations (cp312-cp312-any, py3-cp312-..., cp31-abi3), wrong arch, or glibc > 2.35.
     for bad in (
         f"deep_gemm_ascend-{ver}-cp312-cp312-any.whl",

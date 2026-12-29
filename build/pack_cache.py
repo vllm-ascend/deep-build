@@ -6,13 +6,14 @@ import base64
 import hashlib
 import json
 import os
+import platform
 import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from common import MANIFEST_PATH, cache_version, cann_baseline, load_manifest
+from common import MANIFEST_PATH, cache_version, cann_baseline, host_arch, load_manifest, manylinux_plat
 
 
 def _record_line(arcname: str, data: bytes) -> str:
@@ -130,6 +131,7 @@ def main() -> int:
     p.add_argument("--wheel-out", type=Path, default=None, help="Output directory for deep-jit-cache-a5 .whl")
     p.add_argument("--bisheng-version", default=None, help="Override bisheng version string (useful when repacking)")
     p.add_argument("--patch-rev", default="", help="Optional patch revision overriding manifest.json")
+    p.add_argument("--plat", default=None, help="Override manylinux platform tag (default: host arch from manifest)")
     p.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     args = p.parse_args()
 
@@ -141,7 +143,15 @@ def main() -> int:
     cache_pkg = repo_manifest["cache_package"]
     version = cache_version(repo_manifest, args.patch_rev)
     cann_version, cann_build = cann_baseline(repo_manifest)
-    target_meta = {**repo_manifest["target"], "cann": cann_version, "cann_build": cann_build}
+    arch = host_arch()
+    plat = args.plat or manylinux_plat(repo_manifest, arch)
+    target_meta = {
+        **repo_manifest["target"],
+        "arch": arch,
+        "manylinux_plat": plat,
+        "cann": cann_version,
+        "cann_build": cann_build,
+    }
 
     dg_dir = args.dg_dir.resolve()
     tl_dir = args.tl_dir.resolve()
@@ -181,7 +191,7 @@ def main() -> int:
             pkg_name=cache_pkg["name"],
             import_name=cache_pkg["import_name"],
             version=version,
-            plat=repo_manifest["target"]["manylinux_plat"],
+            plat=plat,
             bundle_manifest=bundle_manifest,
             files=files,
             wheel_out_dir=args.wheel_out.resolve(),

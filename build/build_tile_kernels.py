@@ -2,6 +2,7 @@
 """Build pure-Python tile_kernels wheel with upstream commit hash version."""
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ def build(src_dir: Path, out_dir: Path, patch_rev: str = "") -> Path:
     manifest = load_manifest()
     spec = manifest["packages"]["tile-kernels"]
     commit = subprocess.check_output(["git", "-C", str(src_dir), "rev-parse", "HEAD"], text=True).strip()
+    commit_ts = subprocess.check_output(["git", "-C", str(src_dir), "show", "-s", "--format=%ct", "HEAD"], text=True).strip()
     version = package_version(manifest, spec["base_version"], commit, patch_rev, spec=spec)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -51,9 +53,12 @@ def build(src_dir: Path, out_dir: Path, patch_rev: str = "") -> Path:
             encoding="utf-8",
         )
 
+        env = os.environ.copy()
+        env.setdefault("SOURCE_DATE_EPOCH", commit_ts)
         run(
             [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "--wheel-dir", str(out_dir), "."],
             cwd=checkout,
+            env=env,
         )
 
     expected = out_dir / f"tile_kernels-{version}-py3-none-any.whl"

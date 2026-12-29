@@ -11,7 +11,8 @@ set -eo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC_DIR=${SRC_DIR:-"$REPO_ROOT/src"}
 OUT_DIR=${OUT_DIR:-"$REPO_ROOT/dist"}
-PLAT=${PLAT:-manylinux_2_35_aarch64}
+ARCH=$(uname -m)
+PLAT=${PLAT:-manylinux_2_35_${ARCH}}
 CORE_CONFIGS=${CORE_CONFIGS:-"32:64,36:72"}
 PATCH_REV=${PATCH_REV:-}
 WORKERS=${WORKERS:-$(nproc)}
@@ -63,7 +64,9 @@ import torch, torch_npu, tilelang
 manifest = json.loads((Path(os.environ["REPO_ROOT"]) / "manifest.json").read_text(encoding="utf-8"))
 tgt = manifest["target"]
 
-assert platform.machine() == "aarch64", f"Expected aarch64, got {platform.machine()}"
+arch = platform.machine()
+supported_arches = tuple(tgt.get("architectures") or ("aarch64", "x86_64"))
+assert arch in supported_arches, f"Expected one of {supported_arches}, got {arch}"
 py_ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
 assert py_ver == tgt["python"], f"Expected Python {tgt['python']}, got {py_ver}"
 assert torch.compiled_with_cxx11_abi(), "Expected PyTorch compiled with CXX11_ABI=1"
@@ -78,7 +81,7 @@ expected_npu = tgt.get("torch_npu", tgt["torch"])
 assert npu_dist_version == expected_npu, f"Expected torch-npu {expected_npu}, got {npu_dist_version}"
 assert tilelang.__version__ == tgt["tilelang"], f"Expected tilelang {tgt['tilelang']}, got {tilelang.__version__}"
 
-cann_info = Path("/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/ascend_toolkit_install.info")
+cann_info = Path(f"/usr/local/Ascend/ascend-toolkit/latest/{arch}-linux/ascend_toolkit_install.info")
 assert cann_info.is_file(), f"Missing CANN install info: {cann_info}"
 cann_ver = ""
 for line in cann_info.read_text(encoding="utf-8").splitlines():
@@ -220,6 +223,7 @@ if wants deep-jit-cache-a5; then
     --tl-dir "$OUT_DIR/work/tilelang" \
     --ep-dir "$OUT_DIR/work/ep_jit" \
     --wheel-out "$OUT_DIR/wheels" \
+    --plat "$PLAT" \
     "${PATCH_ARG[@]}"
   CACHE_WHEEL=$(ls "$OUT_DIR/wheels/"deep_jit_cache_a5-*.whl)
   python3 "$REPO_ROOT/tests/test_wheel_abi.py" --max-glibc 2.35 "$CACHE_WHEEL"

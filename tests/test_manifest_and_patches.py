@@ -58,14 +58,22 @@ def test_manifest_abi_matches_wheel_gate_and_platform():
     target = manifest["target"]
     assert target["max_glibc"] == ".".join(map(str, MAX_GLIBC))
     assert target["max_glibcxx"] == ".".join(map(str, MAX_GLIBCXX))
+    assert target["architectures"] == ["aarch64", "x86_64"]
 
-    expected_plat = f"manylinux_{MAX_GLIBC[0]}_{MAX_GLIBC[1]}_aarch64"
-    assert target["manylinux_plat"] == expected_plat
+    expected_plats = {
+        arch: f"manylinux_{MAX_GLIBC[0]}_{MAX_GLIBC[1]}_{arch}"
+        for arch in target["architectures"]
+    }
+    assert target["manylinux_plats"] == expected_plats
 
     build_all = (REPO_ROOT / "scripts" / "build_all.sh").read_text(encoding="utf-8")
-    assert expected_plat in build_all, "build_all.sh must default to the manifest platform"
+    assert f"manylinux_{MAX_GLIBC[0]}_{MAX_GLIBC[1]}_${{ARCH}}" in build_all, (
+        "build_all.sh must default to the manifest manylinux glibc prefix + host arch"
+    )
     assert f"--max-glibc {target['max_glibc']}" in build_all
-    assert expected_plat in (REPO_ROOT / "build" / "common.py").read_text(encoding="utf-8")
+    assert f"manylinux_{MAX_GLIBC[0]}_{MAX_GLIBC[1]}_{{arch}}" in (REPO_ROOT / "build" / "common.py").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_all_python_scripts_compile():
@@ -202,6 +210,23 @@ def test_wheel_abi_gate_rejects_empty_native_wheel(tmp_path):
         zf.writestr("deep_gemm/__init__.py", "")
     errs = verify_wheel(empty_native, max_glibc=(2, 35))
     assert any("expected native .so payload" in e for e in errs), f"Expected rejection, got: {errs}"
+
+
+def test_wheel_abi_expected_elf_machine_per_arch():
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+    from test_wheel_abi import expected_elf_machine
+
+    assert expected_elf_machine("deep_gemm_ascend-0.1.6-cp312-cp312-manylinux_2_35_aarch64.whl") == "AArch64"
+    assert (
+        expected_elf_machine("deep_gemm_ascend-0.1.6-cp312-cp312-manylinux_2_35_x86_64.whl")
+        == "Advanced Micro Devices X86-64"
+    )
+    assert (
+        expected_elf_machine("flash_mla_ascend-0.1.0-py3-none-manylinux_2_34_x86_64.manylinux_2_35_x86_64.whl")
+        == "Advanced Micro Devices X86-64"
+    )
 
 
 def test_replace_exact_fails_on_drift():

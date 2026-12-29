@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a Python-ABI-independent (py3-none-manylinux_2_35_aarch64) flash_mla_ascend wheel.
+"""Build a Python-ABI-independent (py3-none-manylinux_2_35_<arch>) flash_mla_ascend wheel.
 
 Bundles:
   - flash_mla_ascend/_flashmla_C.so (STABLE_TORCH_LIBRARY, TORCH_TARGET_VERSION=2.10+, no libpython)
@@ -17,6 +17,7 @@ from pathlib import Path
 
 from common import (
     build_info_text,
+    cann_arch_dir,
     cann_home,
     package_version,
     load_manifest,
@@ -135,13 +136,14 @@ def compile_flashmla_so(flashmla_src: Path, build_dir: Path, cann: Path) -> Path
     torch_home = Path(torch.__file__).resolve().parent
     torch_npu_home = Path(torch_npu.__file__).resolve().parent
 
+    arch_dir = cann_arch_dir()
     include_dirs = [
         flashmla_src / "csrc",
         flashmla_src / "csrc/3rdparty/kerutils/include",
         *include_paths(),
         torch_npu_home / "include",
-        cann / "aarch64-linux/include",
-        cann / "aarch64-linux/asc/include",
+        cann / arch_dir / "include",
+        cann / arch_dir / "asc/include",
     ]
     inc_flags = [tok for d in include_dirs for tok in ("-isystem", str(d))]
     common_flags = [
@@ -198,7 +200,7 @@ def compile_flashmla_so(flashmla_src: Path, build_dir: Path, cann: Path) -> Path
     if failures:
         raise RuntimeError("FlashMLA compile failures:\n" + "\n".join(failures))
 
-    cann_lib = cann / "aarch64-linux/lib64"
+    cann_lib = cann / arch_dir / "lib64"
     runtime_a = cann_lib / "libascendc_runtime.a"
     if not runtime_a.is_file():
         raise RuntimeError(f"Missing {runtime_a}")
@@ -299,7 +301,7 @@ def main() -> int:
     p.add_argument("--deepinfer-src", type=Path, required=True)
     p.add_argument("--patches", type=Path, default=None)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--plat", default="manylinux_2_35_aarch64")
+    p.add_argument("--plat", default="auto")
     p.add_argument("--patch-rev", default="")
     args = p.parse_args()
     patches_dir = args.patches.resolve() if args.patches is not None else None

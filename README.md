@@ -54,7 +54,7 @@ direct EID fail initialization. Use the same patched wheel on every rank.
 
 ## Build Locally
 
-No NPU device is required. Inside an AArch64 CANN base container:
+No NPU device is required. Inside an AArch64 or x86_64 CANN base container:
 
 ```bash
 bash scripts/install_system_deps.sh

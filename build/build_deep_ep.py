@@ -11,6 +11,7 @@ from pathlib import Path
 from common import (
     base_abi_env,
     build_info_text,
+    cann_arch_dir,
     cann_home,
     package_version,
     load_manifest,
@@ -63,6 +64,17 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
             run(["git", "apply", str(patch)], cwd=checkout)
             patches_applied.append(patch_name)
 
+        arch_dir = cann_arch_dir()
+        backend_hpp = checkout / "third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp"
+        btext = backend_hpp.read_text(encoding="utf-8")
+        btext = replace_exact(
+            btext,
+            '"aarch64-linux/asc/include/adv_api"',
+            f'"{arch_dir}/asc/include/adv_api"',
+            context="deep_ep backend adv_api arch",
+        )
+        backend_hpp.write_text(btext, encoding="utf-8")
+
         init_py = checkout / "deep_ep" / "__init__.py"
         text = init_py.read_text(encoding="utf-8")
         if "import torch_npu" not in text:
@@ -70,6 +82,18 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
 
         setup_py = checkout / "setup.py"
         stext = setup_py.read_text(encoding="utf-8")
+        stext = replace_exact(
+            stext,
+            "        f'{ascend_home}/aarch64-linux/include',\n"
+            "        # TODO(HUAWEI): cleanup include paths\n"
+            "        f'{ascend_home}/aarch64-linux/asc',\n"
+            "        f'{ascend_home}/aarch64-linux/asc/include',",
+            f"        f'{{ascend_home}}/{arch_dir}/include',\n"
+            "        # TODO(HUAWEI): cleanup include paths\n"
+            f"        f'{{ascend_home}}/{arch_dir}/asc',\n"
+            f"        f'{{ascend_home}}/{arch_dir}/asc/include',",
+            context="deep_ep ascend include arch",
+        )
         stext = replace_exact(stext, "name='deep_ep'", "name='deep-ep-ascend'", context="deep_ep name")
         stext = replace_exact(stext, "version=get_package_version(),", f"version={version!r},", context="deep_ep version")
         stext = replace_exact(
@@ -128,7 +152,7 @@ def main() -> int:
     p.add_argument("--src", type=Path, required=True)
     p.add_argument("--patches", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--plat", default="manylinux_2_35_aarch64")
+    p.add_argument("--plat", default="auto")
     p.add_argument("--patch-rev", default="")
     args = p.parse_args()
     build(args.src.resolve(), args.patches.resolve(), args.out.resolve(), args.plat, args.patch_rev)

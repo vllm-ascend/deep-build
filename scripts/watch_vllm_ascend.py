@@ -8,7 +8,7 @@ Design goals:
   and the build image is always reconstructed against the trusted HK SWR mirror.
 - Only ready (non-draft) PRs targeting ``main`` or ``releases/*`` from trusted
   contributors with a CANN baseline ``>= manifest.json`` are eligible.
-- Idempotent and loop-safe: validates Python/ABI/aarch64 wheel tags on Ascend PyPI,
+- Idempotent and loop-safe: validates Python/ABI/arch wheel tags on Ascend PyPI,
   handles partial publication safely, skips tags not yet mirrored to HK SWR, skips
   tags with an active CI run, and does not auto-retry failures on the current commit.
 """
@@ -86,7 +86,7 @@ OPENEULER_TAG_RE = re.compile(
     r"-(?P<arch>\d{2,4})-openeuler(?:\d+\.\d+)?-py(?P<python>\d+\.\d+)$"
 )
 HREF_WHL_RE = re.compile(r"""href=["']([^"'#?]+\.whl)(?:[#?][^"']*)?["']""", re.IGNORECASE)
-MANYLINUX_AARCH64_RE = re.compile(r"^manylinux_2_(\d+)_aarch64$")
+MANYLINUX_RE = re.compile(r"^manylinux_2_(\d+)_(aarch64|x86_64)$")
 
 PACKAGE_TO_INPUT = {pkg: flag for flag, pkg in select_packages.OPERATOR_PACKAGES}
 PACKAGE_TO_INPUT[select_packages.CACHE_PACKAGE] = select_packages.CACHE_FLAG
@@ -309,11 +309,11 @@ def expected_wheel_specs(manifest: dict, cann_suffix: str) -> dict[str, tuple[st
     return specs
 
 
-def _is_compatible_aarch64_platform(plat: str, max_glibc_minor: int) -> bool:
-    if plat in ("linux_aarch64", "manylinux2014_aarch64"):
+def _is_compatible_platform(plat: str, arch: str, max_glibc_minor: int) -> bool:
+    if plat in (f"linux_{arch}", f"manylinux2014_{arch}"):
         return True
-    match = MANYLINUX_AARCH64_RE.match(plat)
-    return bool(match and int(match.group(1)) <= max_glibc_minor)
+    match = MANYLINUX_RE.match(plat)
+    return bool(match and match.group(2) == arch and int(match.group(1)) <= max_glibc_minor)
 
 
 def _is_compatible_py_none(py: str, *, py_major: int, py_minor: int) -> bool:
@@ -328,6 +328,7 @@ def _is_compatible_tag_tuple(
     abi: str,
     plat: str,
     *,
+    arch: str,
     py_major: int,
     py_minor: int,
     max_glibc_minor: int,
@@ -337,7 +338,7 @@ def _is_compatible_tag_tuple(
     if plat == "any":
         return abi == "none" and _is_compatible_py_none(py, py_major=py_major, py_minor=py_minor)
 
-    if not _is_compatible_aarch64_platform(plat, max_glibc_minor):
+    if not _is_compatible_platform(plat, arch, max_glibc_minor):
         return False
 
     if abi == cp_exact:
@@ -356,10 +357,11 @@ def is_compatible_wheel(
     *,
     dist_name: str,
     version: str,
+    arch: str = "aarch64",
     python_version: str = "3.12",
     max_glibc: str = "2.35",
 ) -> bool:
-    """Return True if ``filename`` matches ``(dist_name, version)`` and a valid A5 aarch64 PEP 427 tag tuple."""
+    """Return True if ``filename`` matches ``(dist_name, version)`` and a valid A5 PEP 427 tag tuple for ``arch``."""
     if not filename.endswith(".whl"):
         return False
     parts = filename[:-4].split("-")
@@ -380,6 +382,7 @@ def is_compatible_wheel(
                     py,
                     abi,
                     plat,
+                    arch=arch,
                     py_major=py_major,
                     py_minor=py_minor,
                     max_glibc_minor=max_glibc_minor,
@@ -424,11 +427,12 @@ def find_missing_wheels(
     manifest: dict,
     cann_suffix: str,
     *,
+    arch: str = "aarch64",
     pypi_base_url: str = PYPI_BASE_URL,
     index_cache: dict[str, list[str]] | None = None,
     http_get=_http_request,
 ) -> list[str]:
-    """Return package names missing a compatible wheel for ``cann_suffix`` on PyPI."""
+    """Return package names missing a compatible wheel for ``(cann_suffix, arch)`` on PyPI."""
     expected = expected_wheel_specs(manifest, cann_suffix)
     py_ver = manifest["target"]["python"]
     max_glibc = manifest["target"]["max_glibc"]
@@ -436,7 +440,14 @@ def find_missing_wheels(
     for project, (dist_name, version) in expected.items():
         wheels = fetch_pypi_index(project, pypi_base_url=pypi_base_url, cache=index_cache, http_get=http_get)
         if not any(
-            is_compatible_wheel(whl, dist_name=dist_name, version=version, python_version=py_ver, max_glibc=max_glibc)
+            is_compatible_wheel(
+                whl,
+                dist_name=dist_name,
+                version=version,
+                arch=arch,
+                python_version=py_ver,
+                max_glibc=max_glibc,
+            )
             for whl in wheels
         ):
             missing.append(project)

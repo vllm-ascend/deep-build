@@ -29,6 +29,7 @@ from collections.abc import Callable
 import importlib.util
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -346,7 +347,7 @@ def _merge_worker_cache(worker_cache: Path, dst_cache: Path) -> None:
             continue
         dst_ver = dst_cache / ver_dir.name
         dst_ver.mkdir(parents=True, exist_ok=True)
-        for sub_rel in ("ascend-binaries", "linux-aarch64/kernels"):
+        for sub_rel in ("ascend-binaries", f"linux-{platform.machine()}/kernels"):
             src_sub = ver_dir / sub_rel
             if not src_sub.is_dir():
                 continue
@@ -528,7 +529,7 @@ def main() -> int:
 
     import tilelang
 
-    kernel_dirs = sorted(p.name for p in cache_dir.glob("*/linux-aarch64/kernels/*") if p.is_dir())
+    kernel_dirs = sorted(p.name for p in cache_dir.glob(f"*/linux-{platform.machine()}/kernels/*") if p.is_dir())
     aibins = sorted(p.name for p in cache_dir.glob("*/ascend-binaries/*/*.aibin"))
     if not aibins or not kernel_dirs or len(aibins) > len(kernel_dirs):
         raise RuntimeError(

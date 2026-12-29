@@ -11,6 +11,7 @@ from pathlib import Path
 from common import (
     base_abi_env,
     build_info_text,
+    cann_arch_dir,
     cann_home,
     package_version,
     load_manifest,
@@ -88,8 +89,21 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         )
         platform_py.write_text(ptext, encoding="utf-8")
 
+        arch_dir = cann_arch_dir()
         setup_py = checkout / "setup.py"
         stext = setup_py.read_text(encoding="utf-8")
+        stext = replace_exact(
+            stext,
+            'str(Path(asc_home) / "aarch64-linux" / "asc" / "include")',
+            f'str(Path(asc_home) / {arch_dir!r} / "asc" / "include")',
+            context="deep_select asc include arch",
+        )
+        stext = replace_exact(
+            stext,
+            'str(Path(asc_home) / "aarch64-linux" / "lib64" / "libascendc_runtime.a")',
+            f'str(Path(asc_home) / {arch_dir!r} / "lib64" / "libascendc_runtime.a")',
+            context="deep_select ascendc runtime arch",
+        )
         stext = replace_exact(stext, 'name="deep_select"', 'name="deep-select-ascend"', context="deep_select name")
         stext = replace_exact(
             stext,
@@ -141,7 +155,7 @@ def main() -> int:
     p.add_argument("--src", type=Path, required=True)
     p.add_argument("--patches", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--plat", default="manylinux_2_35_aarch64")
+    p.add_argument("--plat", default="auto")
     p.add_argument("--patch-rev", default="")
     args = p.parse_args()
     build(args.src.resolve(), args.patches.resolve(), args.out.resolve(), args.plat, args.patch_rev)

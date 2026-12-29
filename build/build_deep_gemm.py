@@ -11,6 +11,7 @@ from pathlib import Path
 from common import (
     base_abi_env,
     build_info_text,
+    cann_arch_dir,
     cann_home,
     package_version,
     load_manifest,
@@ -58,6 +59,17 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         for patch_name in SOURCE_PATCHES:
             patch = (patches_dir / patch_name).resolve()
             run(["git", "apply", str(patch)], cwd=checkout)
+
+        arch_dir = cann_arch_dir()
+        backend_hpp = checkout / "third-party/deep-jit/include/deep_jit/backend/ascend/backend.hpp"
+        btext = backend_hpp.read_text(encoding="utf-8")
+        btext = replace_exact(
+            btext,
+            '"aarch64-linux/asc/include/adv_api"',
+            f'"{arch_dir}/asc/include/adv_api"',
+            context="deep_gemm backend adv_api arch",
+        )
+        backend_hpp.write_text(btext, encoding="utf-8")
 
         init_py = checkout / "deep_gemm" / "__init__.py"
         text = init_py.read_text(encoding="utf-8")
@@ -115,7 +127,7 @@ def main() -> int:
     p.add_argument("--src", type=Path, required=True)
     p.add_argument("--patches", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--plat", default="manylinux_2_35_aarch64")
+    p.add_argument("--plat", default="auto")
     p.add_argument("--patch-rev", default="")
     args = p.parse_args()
     build(args.src.resolve(), args.patches.resolve(), args.out.resolve(), args.plat, args.patch_rev)

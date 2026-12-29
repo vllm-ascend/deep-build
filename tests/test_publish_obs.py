@@ -112,18 +112,21 @@ def test_workflow_publishes_from_a_branch_dispatch_when_opted_in() -> None:
 
 def test_workflow_names_artifact_and_run_from_the_cann_image() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    # The artifact name tracks the parsed image suffix; publish-obs downloads
-    # the same artifact through the build job's output.
-    assert 'echo "name=deep-build-a5-${DEEP_CANN_SUFFIX}" >> "$GITHUB_OUTPUT"' in workflow
-    assert "artifact_name: ${{ steps.artifact.outputs.name }}" in workflow
+    # The artifact name tracks the parsed image suffix and target arch; publish-obs
+    # downloads all arch artifacts through the build job's prefix output.
+    assert 'echo "prefix=deep-build-a5-${DEEP_CANN_SUFFIX}" >> "$GITHUB_OUTPUT"' in workflow
+    assert 'echo "name=deep-build-a5-${DEEP_CANN_SUFFIX}-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"' in workflow
+    assert "artifact_prefix: ${{ steps.artifact.outputs.prefix }}" in workflow
     assert (
         "          name: ${{ steps.artifact.outputs.name }}\n"
         "          path: dist/release/*"
     ) in workflow
     assert (
-        "          name: ${{ needs.l2-l3-cpu-build.outputs.artifact_name }}\n"
-        "          path: dist/release"
+        "          pattern: ${{ needs.l2-l3-cpu-build.outputs.artifact_prefix }}-*\n"
+        "          path: dist/artifacts"
     ) in workflow
+    assert "ubuntu-24.04-arm" in workflow
+    assert "ubuntu-24.04" in workflow
     assert "name: deep-build-a5-cann\n" not in workflow
     # Run titles show the dispatched image so different CANN baselines are easy
     # to tell apart in the Actions list.

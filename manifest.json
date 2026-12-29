@@ -15,7 +15,11 @@
     "torch": "2.13.0",
     "torch_npu": "2.13.0.post1",
     "tilelang": "0.1.15",
-    "manylinux_plat": "manylinux_2_35_aarch64",
+    "architectures": ["aarch64", "x86_64"],
+    "manylinux_plats": {
+      "aarch64": "manylinux_2_35_aarch64",
+      "x86_64": "manylinux_2_35_x86_64"
+    },
     "max_glibc": "2.35",
     "max_glibcxx": "3.4.30"
   },

@@ -18,6 +18,14 @@ on:
         description: "Base image with CANN (Ubuntu 22.04, Python 3.12). Its tag is parsed for the wheel version suffix; a trailing @sha256 digest is optional. Defaults to the SWR ap-southeast-1 image."
         required: false
         default: "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12"
+      arch:
+        description: "Target CPU architecture(s) to build"
+        type: choice
+        default: "all"
+        options:
+          - "all"
+          - "aarch64"
+          - "x86_64"
       publish_obs:
         description: "Also publish the built wheels to Huawei OBS"
         type: boolean
@@ -61,6 +69,8 @@ jobs:
   l1-static-checks:
     name: L1 Manifest, Patches & Syntax
     runs-on: ubuntu-latest
+    outputs:
+      arch_matrix: ${{ steps.arch.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,22 +82,47 @@ jobs:
         run: python3 -m pip install --quiet pytest
       - name: Run L1 unit tests
         run: pytest -sv tests/test_manifest_and_patches.py tests/test_megamoe_profiles.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py tests/test_compiler_selection.py tests/test_watch_vllm_ascend.py
+      - name: Resolve target architectures
+        id: arch
+        env:
+          INPUT_ARCH: ${{ inputs.arch || 'all' }}
+        run: |
+          case "$INPUT_ARCH" in
+            aarch64)
+              MATRIX='[{"arch":"aarch64","runner":"ubuntu-24.04-arm"}]'
+              ;;
+            x86_64)
+              MATRIX='[{"arch":"x86_64","runner":"ubuntu-24.04"}]'
+              ;;
+            all)
+              MATRIX='[{"arch":"aarch64","runner":"ubuntu-24.04-arm"},{"arch":"x86_64","runner":"ubuntu-24.04"}]'
+              ;;
+            *)
+              echo "Unsupported arch: $INPUT_ARCH" >&2
+              exit 2
+              ;;
+          esac
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
   l2-l3-cpu-build:
-    name: L2/L3 Pure-CPU Wheels & JIT Cache Build
+    name: L2/L3 Pure-CPU Wheels & JIT Cache Build (${{ matrix.arch }})
     needs: l1-static-checks
     # Tag pushes run the full build. A manual dispatch runs it on any ref so the
-    # ARM64 pipeline can be exercised on main before cutting a release tag.
+    # ARM64/x86_64 pipelines can be exercised on main before cutting a release tag.
     if: startsWith(github.ref, 'refs/tags/public-release-') || github.event_name == 'workflow_dispatch'
-    # GitHub-hosted free ARM64 runner (4 vCPU / 16 GB RAM / ~72 GB root disk).
-    runs-on: ubuntu-24.04-arm
-    # The 885-kernel JIT precompile takes ~60-120 min on 4 vCPU.
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.l1-static-checks.outputs.arch_matrix) }}
+    # GitHub-hosted runners (4 vCPU / 16 GB RAM / ~72 GB root disk).
+    runs-on: ${{ matrix.runner }}
+    # The JIT precompile takes ~60-120 min on 4 vCPU.
     timeout-minutes: 300
     outputs:
-      # Shared with publish-obs so the artifact name can follow the CANN tag.
-      artifact_name: ${{ steps.artifact.outputs.name }}
+      # Shared with publish-obs so it can download all matrix artifacts for this CANN tag.
+      artifact_prefix: ${{ steps.artifact.outputs.prefix }}
     permissions:
-      contents: write
+      contents: read
     env:
       # The tag is the single source for the wheel version suffix. The inputs
       # context is empty for push events, so repeat the default reference as a
@@ -103,7 +138,9 @@ jobs:
       # the step that wrote them.
       - name: Name the build artifact
         id: artifact
-        run: echo "name=deep-build-a5-${DEEP_CANN_SUFFIX}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "prefix=deep-build-a5-${DEEP_CANN_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "name=deep-build-a5-${DEEP_CANN_SUFFIX}-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
       - name: Resolve package selection
         env:
           INPUT_DEEP_GEMM: ${{ inputs.deep_gemm }}
@@ -184,11 +221,6 @@ jobs:
         with:
           name: ${{ steps.artifact.outputs.name }}
           path: dist/release/*
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/public-release-')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/release/*
 
   publish-obs:
     name: Publish wheels to Huawei OBS
@@ -202,7 +234,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: ascend-pypi-release
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -210,8 +242,42 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.l2-l3-cpu-build.outputs.artifact_name }}
-          path: dist/release
+          pattern: ${{ needs.l2-l3-cpu-build.outputs.artifact_prefix }}-*
+          path: dist/artifacts
+      - name: Merge and verify multi-arch release artifacts
+        run: |
+          set -euo pipefail
+          rm -rf dist/release
+          mkdir -p dist/release
+          for dir in dist/artifacts/*; do
+            [ -d "$dir" ] || continue
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            for whl in "$dir"/*.whl; do
+              [ -f "$whl" ] || continue
+              base=$(basename "$whl")
+              if [ -f "dist/release/$base" ]; then
+                if [[ "$base" == *-any.whl ]]; then
+                  if cmp -s "$whl" "dist/release/$base"; then
+                    echo "Verified identical pure-Python wheel across arches: $base"
+                  else
+                    echo "Keeping first pure-Python wheel copy (zip metadata differs): $base"
+                  fi
+                else
+                  echo "Unexpected duplicate platform wheel across architectures: $base" >&2
+                  exit 1
+                fi
+              else
+                cp -f "$whl" "dist/release/$base"
+              fi
+            done
+          done
+          (cd dist/release && sha256sum *.whl > SHA256SUMS && sha256sum -c SHA256SUMS)
+          ls -lh dist/release/
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/public-release-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/release/*
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

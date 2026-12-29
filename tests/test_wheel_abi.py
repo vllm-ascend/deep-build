@@ -28,6 +28,7 @@ ALLOWED_NEEDED_PATTERNS = (
     r"^libpthread\.so\.\d+$",
     r"^librt\.so\.\d+$",
     r"^ld-linux-aarch64\.so\.\d+$",
+    r"^ld-linux-x86-64\.so\.\d+$",
     r"^libgcc_s\.so\.\d+$",
     r"^libstdc\+\+\.so\.6$",  # gated per-wheel via allow_libstdcxx + MAX_GLIBCXX
     r"^libtorch(_cpu|_python|_npu)?\.so$",
@@ -100,12 +101,36 @@ def find_leaked_std_symbols(so_path: Path) -> list[str]:
     return leaked
 
 
-def inspect_elf(so_path: Path, rel_name: str, *, max_glibc: tuple[int, ...], allow_libstdcxx: bool) -> list[str]:
+ELF_MACHINE_BY_ARCH = {
+    "aarch64": "AArch64",
+    "x86_64": "Advanced Micro Devices X86-64",
+}
+
+
+def expected_elf_machine(wheel_name: str) -> str:
+    """Infer the expected readelf Machine header string from a wheel filename."""
+    stem = wheel_name[:-4] if wheel_name.endswith(".whl") else wheel_name
+    plat_tag = stem.rsplit("-", 1)[-1]
+    if "x86_64" in plat_tag:
+        return ELF_MACHINE_BY_ARCH["x86_64"]
+    if "aarch64" in plat_tag:
+        return ELF_MACHINE_BY_ARCH["aarch64"]
+    return ELF_MACHINE_BY_ARCH["aarch64"]
+
+
+def inspect_elf(
+    so_path: Path,
+    rel_name: str,
+    *,
+    max_glibc: tuple[int, ...],
+    allow_libstdcxx: bool,
+    expected_machine: str = ELF_MACHINE_BY_ARCH["aarch64"],
+) -> list[str]:
     errors: list[str] = []
 
     hdr = subprocess.check_output(["readelf", "-h", str(so_path)], text=True)
-    if "AArch64" not in hdr:
-        errors.append(f"{rel_name}: expected AArch64 ELF machine header")
+    if expected_machine not in hdr:
+        errors.append(f"{rel_name}: expected {expected_machine} ELF machine header")
 
     dyn = subprocess.check_output(["readelf", "-d", str(so_path)], text=True)
     needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dyn)
@@ -177,6 +202,7 @@ def verify_wheel(wheel_path: Path, *, max_glibc: tuple[int, ...] = MAX_GLIBC) ->
             if not policy["expect_so"]:
                 errors.append(f"{wheel_path.name}: unexpected native .so files in pure-Python wheel: {so_files}")
 
+            machine = expected_elf_machine(wheel_path.name)
             for m in so_files:
                 base = Path(m).name
                 if ".libs/" in m and any(base.startswith(p) for p in FORBIDDEN_VENDORED_PREFIXES):
@@ -188,7 +214,13 @@ def verify_wheel(wheel_path: Path, *, max_glibc: tuple[int, ...] = MAX_GLIBC) ->
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(zf.read(m))
                 errors.extend(
-                    inspect_elf(dst, m, max_glibc=max_glibc, allow_libstdcxx=policy["allow_libstdcxx"])
+                    inspect_elf(
+                        dst,
+                        m,
+                        max_glibc=max_glibc,
+                        allow_libstdcxx=policy["allow_libstdcxx"],
+                        expected_machine=machine,
+                    )
                 )
     return errors
 
