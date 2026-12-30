@@ -11,7 +11,7 @@
 
 ## Packages
 
-Pinned upstream commits and toolchain baselines live in [`manifest.json`](manifest.json).
+Pinned upstream commits and toolchain baselines live in [`manifest.json`](manifest.json); per-revision changes are tracked in [`CHANGELOG.md`](CHANGELOG.md).
 
 - `deep-gemm-ascend` — DeepGEMM operators for Ascend
 - `deep-ep-ascend` — DeepEP communication & Engram fetch operators
