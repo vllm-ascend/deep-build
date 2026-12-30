@@ -29,6 +29,7 @@ def test_manifest_schema_and_commits():
     assert target["npu_arch"] == "dav-3510"
     assert target["num_aicore_cores"] == 32
     assert target["num_vec_cores"] == 64
+    assert target["core_configs"] == [[32, 64], [36, 72], [28, 56]]
     assert target["torch_npu"].startswith(target["torch"]), "torch_npu must track the torch pin"
 
     model = manifest["model_profile"]
@@ -256,6 +257,17 @@ def test_deepep_source_patch_order(monkeypatch):
     patches = manifest["packages"]["deep-ep-ascend"]["patches"]
     assert SOURCE_PATCHES == tuple(name for name in patches if name.endswith(".patch"))
     assert SOURCE_PATCHES.index("deepep_cpu_offload.patch") < SOURCE_PATCHES.index("deepep_direct_clos_eid.patch")
+    assert SOURCE_PATCHES.index("deepep_direct_clos_eid.patch") < SOURCE_PATCHES.index("deepep_l0_mesh.patch")
+
+    l0_patch_text = (REPO_ROOT / "patches" / "deepep_l0_mesh.patch").read_text(encoding="utf-8")
+    for token in (
+        "use_mesh_scaleup",
+        "acquire_scaleup_mem_channels_hccl",
+        "use_scaleup_jetties",
+        "SUPPORTS_L0_MESH",
+        "HCCL_CHECK",
+    ):
+        assert token in l0_patch_text, f"deepep_l0_mesh.patch missing {token!r}"
 
     patch_text = (REPO_ROOT / "patches" / "deepep_cpu_offload.patch").read_text(encoding="utf-8")
     for token in (
@@ -282,10 +294,14 @@ def test_flashmla_36core_patch_registered_and_dynamic_num_sm(monkeypatch):
     patches = manifest["packages"]["flash-mla-ascend"]["patches"]
     assert SOURCE_PATCHES == tuple(patches)
     assert "flashmla_36core_compat.patch" in patches
+    assert "flashmla_topk_zero_fix.patch" in patches
+    assert SOURCE_PATCHES.index("flashmla_36core_compat.patch") < SOURCE_PATCHES.index("flashmla_topk_zero_fix.patch")
 
     patch_text = (REPO_ROOT / "patches" / "flashmla_36core_compat.patch").read_text(encoding="utf-8")
     assert "q_tokens_per_job_step" in patch_text
     assert "min(total_q * NUM_HEAD_SPLITS, (uint32_t)params.num_sm)" in patch_text
+    topk_patch_text = (REPO_ROOT / "patches" / "flashmla_topk_zero_fix.patch").read_text(encoding="utf-8")
+    assert "if (index_copy_len > 0)" in topk_patch_text
     assert "--patches" in (REPO_ROOT / "scripts" / "build_all.sh").read_text(encoding="utf-8")
 
 
@@ -448,7 +464,7 @@ def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
                 f"{root}/dg_jit/manifest.json",
                 json.dumps(
                     {
-                        "core_configs": [[32, 64], [36, 72]],
+                        "core_configs": [[32, 64], [36, 72], [28, 56]],
                         "covered_ep_sizes": [8, 16, 32, 64, 128],
                         "w8a8_moe_profiles": w8a8_profiles,
                     }
@@ -472,20 +488,20 @@ def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
 
     good = _build_wheel(
         tmp_path / "good.whl",
-        [("true", "32"), ("false", "32"), ("true", "36"), ("false", "36")],
+        [("true", "32"), ("false", "32"), ("true", "36"), ("false", "36"), ("true", "28"), ("false", "28")],
     )
     tci.verify_bundle(good, run_dg_scan=False)
 
-    missing_fp8_36 = _build_wheel(
+    missing_fp8_28 = _build_wheel(
         tmp_path / "missing.whl",
-        [("true", "32"), ("false", "32"), ("true", "36")],
+        [("true", "32"), ("false", "32"), ("true", "36"), ("false", "36"), ("true", "28")],
     )
     with pytest.raises(AssertionError, match="Missing non-paged mqa_logits signatures"):
-        tci.verify_bundle(missing_fp8_36, run_dg_scan=False)
+        tci.verify_bundle(missing_fp8_28, run_dg_scan=False)
 
     missing_w8a8_profiles = _build_wheel(
         tmp_path / "missing_w8a8.whl",
-        [("true", "32"), ("false", "32"), ("true", "36"), ("false", "36")],
+        [("true", "32"), ("false", "32"), ("true", "36"), ("false", "36"), ("true", "28"), ("false", "28")],
         w8a8_profiles=[],
     )
     with pytest.raises(AssertionError, match="w8a8_moe_profiles mismatch"):
@@ -501,6 +517,22 @@ def test_deepgemm_source_patch_order_and_w8a8_contract(monkeypatch):
     assert SOURCE_PATCHES == tuple(name for name in patches if name.endswith(".patch"))
     assert SOURCE_PATCHES.index("deepgemm_offline_target.patch") < SOURCE_PATCHES.index("deepgemm_w8a8_megamoe.patch")
     assert SOURCE_PATCHES.index("deepgemm_36core_compat.patch") < SOURCE_PATCHES.index("deepgemm_w8a8_megamoe.patch")
+    assert SOURCE_PATCHES.index("deepgemm_w8a8_megamoe.patch") < SOURCE_PATCHES.index("deepgemm_28core_compat.patch")
+
+    p28_bytes = (REPO_ROOT / "patches" / "deepgemm_28core_compat.patch").read_bytes()
+    assert b"\r\n" not in p28_bytes, "deepgemm_28core_compat.patch must use LF line endings"
+    p28_text = p28_bytes.decode("utf-8")
+    for token in (
+        "v41f_wv_o_proj_28core",
+        "_wv_o_supported_ai_cores",
+        "_mega_mhc_supported_ai_cores",
+        "_mega_moe_supported_ai_cores",
+        "resolve_mega_moe_num_ai_cores",
+        "CoreGeometry",
+        "DG_MEGA_MOE_NUM_AI_CORES",
+        "kMaxExponent",
+    ):
+        assert token in p28_text, f"deepgemm_28core_compat.patch missing {token!r}"
 
     patch_bytes = (REPO_ROOT / "patches" / "deepgemm_w8a8_megamoe.patch").read_bytes()
     assert b"\r\n" not in patch_bytes, "Patch file must use LF line endings"

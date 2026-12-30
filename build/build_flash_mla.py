@@ -28,7 +28,10 @@ from common import (
 
 NPU_ARCH = "dav-3510"
 TORCH_TARGET_VERSION = "0x020a000000000000"  # PyTorch Stable ABI >= 2.10
-SOURCE_PATCHES = ("flashmla_36core_compat.patch",)
+SOURCE_PATCHES = (
+    "flashmla_36core_compat.patch",
+    "flashmla_topk_zero_fix.patch",
+)
 HOST_SOURCES = (
     "csrc/api/api.cpp",
     "csrc/api/sparse_prefill.cpp",

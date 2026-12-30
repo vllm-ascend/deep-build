@@ -38,7 +38,7 @@ def main() -> int:
     sms = dg._C.get_num_sms()
     print(f"deep_gemm real hardware: npu_arch={arch}, num_sms={sms}, ro_cache_kernels={len(list_cache_entries(ro_dg))}")
     assert arch == 3510, f"Expected npu_arch=3510, got {arch}"
-    assert sms in (32, 36), f"Expected num_sms in (32, 36), got {sms}"
+    assert sms in (28, 32, 36), f"Expected num_sms in (28, 32, 36), got {sms}"
 
     def check_step(name: str, fn):
         before = list_cache_entries(rw_dg)
@@ -85,23 +85,28 @@ def main() -> int:
             dg.fp8_fp4_gemm_nt((x, xs), (w, ws), out, recipe=(1, 1, 32))
     all_misses["PR24599:QKV"] = check_step("PR #24599 QKV fp8_fp4_gemm_nt (r=4,16,32,64,256,1024)", run_qkv)
 
-    # 4. PR #24599 Fused Decode WoA/WoB
+    # 4. PR #24599 Fused Decode WoA/WoB (nonzero inputs verify finite nonzero output)
     def run_wo():
+        # UE8M0 scale byte 127 encodes 2^0 = 1.0 -> packed int16 0x7f7f
+        sf_one = 0x7F7F
         wa = (
-            torch.zeros((8, 1024, 4096), dtype=torch.float8_e4m3fn, device=dev),
-            torch.zeros((8, 64, 1024), dtype=torch.int16, device=dev).transpose(1, 2),
+            torch.full((8, 1024, 4096), 0.125, dtype=torch.float32, device=dev).to(torch.float8_e4m3fn),
+            torch.full((8, 64, 1024), sf_one, dtype=torch.int16, device=dev).transpose(1, 2),
         )
         wb = (
-            torch.zeros((5120, 8192), dtype=torch.float8_e4m3fn, device=dev),
-            torch.zeros((128, 5120), dtype=torch.int16, device=dev).T,
+            torch.full((5120, 8192), 0.125, dtype=torch.float32, device=dev).to(torch.float8_e4m3fn),
+            torch.full((128, 5120), sf_one, dtype=torch.int16, device=dev).T,
         )
         for r in (16, 64, 128, 256, 1024):
             x = (
-                torch.zeros((r, 8, 4096), dtype=torch.float8_e4m3fn, device=dev),
-                torch.zeros((8, 64, r), dtype=torch.int16, device=dev).permute(2, 0, 1),
+                torch.full((r, 8, 4096), 0.125, dtype=torch.float32, device=dev).to(torch.float8_e4m3fn),
+                torch.full((8, 64, r), sf_one, dtype=torch.int16, device=dev).permute(2, 0, 1),
             )
             y = torch.empty((r, 5120), dtype=torch.bfloat16, device=dev)
             dg.experimental.v41f_wv_o_proj(x, wa, wb, y)
+            if r == 16:
+                torch.npu.synchronize()
+                assert torch.isfinite(y).all() and (y.abs() > 0).all(), "v41f_wv_o_proj produced non-finite or zero output"
     all_misses["PR24599:Wo"] = check_step("PR #24599 WoA/WoB v41f_wv_o_proj (r=16,64,128,256,1024)", run_wo)
 
     # 5. PR #24151 MegaMHC (BF16, FP8 routed, FP8 GEMM)
@@ -216,6 +221,16 @@ def main() -> int:
         assert len(out_fmla) == 3 and out_fmla[0].shape == (s_q, h_q, d_qk)
         assert all(torch.isfinite(t).all() for t in out_fmla), f"Non-finite output from sparse_prefill_fwd (h_q={h_q})"
 
+        # Exercise topk_length=0 graph-padding edge case (schema: attn_sink, topk_length)
+        topk_len_zero = torch.zeros((s_q,), dtype=torch.int32, device=dev)
+        out_zero = torch.ops.flash_mla.sparse_prefill_fwd(
+            q_fmla, kv_fmla, idx_fmla, d_qk ** -0.5, d_qk, None, topk_len_zero
+        )
+        torch.npu.synchronize()
+        assert torch.isfinite(out_zero[0]).all() and (out_zero[0] == 0).all(), (
+            f"Expected zero finite output for topk_length=0 (h_q={h_q})"
+        )
+
         s_q_fused = 4096
         q_fused = torch.randn((s_q_fused, h_q, d_qk), dtype=torch.bfloat16, device=dev)
         idx_fused = torch.arange(topk, dtype=torch.int32, device=dev).view(1, 1, topk).expand(s_q_fused, 1, topk).contiguous()
@@ -230,7 +245,9 @@ def main() -> int:
         torch.npu.synchronize()
         assert out_fp8.shape == (s_q_fused, 8, (h_q // 8) * d_qk)
         assert torch.isfinite(max_logits).all() and torch.isfinite(lse).all()
-        assert (out_sf[sms * 64:] != 0).all(), f"Missing SF transpose output past first {sms}-core wave (h_q={h_q})"
+        # h_q=128 uses NUM_HEAD_SPLITS=2 (wave = sms*32); h_q=64 uses NUM_HEAD_SPLITS=1 (wave = sms*64)
+        wave_tokens = sms * (32 if h_q == 128 else 64)
+        assert (out_sf[wave_tokens:] != 0).all(), f"Missing SF transpose output past first {sms}-core wave (h_q={h_q})"
     print(
         f"  [OK] flash_mla_ascend loaded {so} and executed sparse_prefill_fwd + fused_norm_rope_attn_rope_cast_fwd "
         f"(h_q=64/128, s_q={s_q_fused}) on full {sms}-core A5 NPU ({(time.perf_counter()-t0)*1000:.1f} ms)"

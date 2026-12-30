@@ -1,6 +1,6 @@
 {
   "release_tag": "public-release-26-12-a5-cann9.3.0",
-  "patch_rev": "p4",
+  "patch_rev": "p6",
   "target": {
     "hardware": "Ascend950DT",
     "soc_name": "Ascend950DT_9582",
@@ -8,7 +8,7 @@
     "npu_arch_num": 3510,
     "num_aicore_cores": 32,
     "num_vec_cores": 64,
-    "core_configs": [[32, 64], [36, 72]],
+    "core_configs": [[32, 64], [36, 72], [28, 56]],
     "cann": "9.3.0",
     "cann_build": "20261203200000",
     "python": "3.12",
@@ -59,13 +59,13 @@
         "deepgemm_36core_compat.patch",
         "deepgemm_compiler_hash.patch",
         "deepgemm_mqa_l2_cache_hint.patch",
-        "deepgemm_w8a8_megamoe.patch"
+        "deepgemm_w8a8_megamoe.patch",
+        "deepgemm_28core_compat.patch"
       ]
     },
     "deep-ep-ascend": {
       "import_name": "deep_ep",
       "base_version": "1.1.0",
-      "patch_rev": "p5",
       "repo": "https://github.com/deepseek-ai/DeepEP-Ascend.git",
       "commit": "a161447ba0baa06731397443d419166f88d31e97",
       "submodules": ["third-party/deep_jit"],
@@ -74,7 +74,8 @@
         "deepep_offline_target.patch",
         "deepep_compiler_hash.patch",
         "deepep_cpu_offload.patch",
-        "deepep_direct_clos_eid.patch"
+        "deepep_direct_clos_eid.patch",
+        "deepep_l0_mesh.patch"
       ]
     },
     "deep-select-ascend": {
@@ -96,7 +97,8 @@
       "deepinfer_repo": "https://github.com/deepseek-ai/DeepInfer.git",
       "deepinfer_commit": "d585e6542c0571176272d703f03c4807ae901284",
       "patches": [
-        "flashmla_36core_compat.patch"
+        "flashmla_36core_compat.patch",
+        "flashmla_topk_zero_fix.patch"
       ]
     },
     "tile-kernels": {

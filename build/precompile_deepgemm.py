@@ -54,8 +54,11 @@ PREFILL_ROWS = tuple(range(1024 + PREFILL_ROW_STEP, PREFILL_MAX_ROWS + 1, PREFIL
 # Full dense sweep of 1..1024 + step-16 prefill sweep up to 32768 (matches full 1..32768 heuristic set)
 GEMM_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
 
-# Full dense sweep of 1..1024 + discrete MegaMHC prefill buckets (covers all 75 unique templates)
-MHC_ROWS = tuple(range(1, 1025)) + (1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384)
+# Full dense sweep of 1..1024 + discrete MegaMHC prefill buckets (covers all 75 32-core & 87 28-core templates)
+MHC_ROWS = tuple(range(1, 1025)) + (
+    1025, 1121, 1152, 1345, 1376, 1536, 1537, 1569, 1600,
+    2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384,
+)
 GATE_ROWS = GEMM_ROWS
 LMHEAD_ROWS = GEMM_ROWS
 MOE_RANK_MAX_TOKENS = {
@@ -407,6 +410,7 @@ def _build_mqa_tasks(dg):
 def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_vec: int, verify: bool, workers: int) -> None:
     os.environ["DG_JIT_CACHE_DIR"] = str(cache_dir)
     os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    os.environ.pop("DG_MEGA_MOE_NUM_AI_CORES", None)
 
     global torch
     import torch
@@ -429,6 +433,7 @@ def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_
             for name, fn in [
                 *_build_projection_tasks(dg),
                 *_build_lmhead_tasks(dg),
+                *_build_mega_mhc_tasks(dg),
                 *_build_w4a8_moe_tasks(dg),
                 *_build_w8a8_moe_tasks(dg),
             ]:
@@ -436,7 +441,7 @@ def scan(cache_dir: Path, *, soc_name: str, npu_arch: int, num_aicore: int, num_
         finally:
             dg._C.set_projection_cache_only(False)
         print(
-            f"[PASS] Pure-CPU projection, LMHead, W4A8 & W8A8 MegaMoE cache-only verification passed in {perf_counter() - started:.2f}s",
+            f"[PASS] Pure-CPU projection, LMHead, MegaMHC, W4A8 & W8A8 MegaMoE cache-only verification passed in {perf_counter() - started:.2f}s",
             flush=True,
         )
         return
@@ -551,8 +556,8 @@ def main() -> int:
     p.add_argument("--num-vec", type=int, default=64)
     p.add_argument(
         "--core-configs",
-        default="32:64,36:72",
-        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72')",
+        default="32:64,36:72,28:56",
+        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72,28:56')",
     )
     p.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 16))
     p.add_argument("--verify-only", action="store_true")

@@ -56,19 +56,22 @@ def _run_worker(args: argparse.Namespace) -> int:
         for scaleup in SCALEUP_RANKS:
             if scaleup > dp_size:
                 continue
-            # Barrier kernels invoked during EngramBuffer.set_config()
+            # Barrier kernels invoked during EngramBuffer (0 scaleup jetties, CLOS & L0 mesh)
+            # and Buffer/PPBuffer (num_vec scaleup jetties, CLOS, including wait_completion=True teardown)
             scaleout_jetties = 0 if scaleup == dp_size else args.num_vec
-            for seq in (True, False):
-                deep_ep._C.compile_barrier_offline(
-                    num_ranks=dp_size,
-                    num_scaleup_ranks=scaleup,
-                    num_scaleup_jetties=args.num_vec,
-                    num_scaleout_jetties=scaleout_jetties,
-                    sequential=seq,
-                    num_timeout_cycles=100000000000,
-                    wait_completion=False,
-                )
-                barrier_count += 1
+            for scaleup_jetties, wait_modes in ((args.num_vec, (False, True)), (0, (False,))):
+                for seq in (True, False):
+                    for wait_comp in wait_modes:
+                        deep_ep._C.compile_barrier_offline(
+                            num_ranks=dp_size,
+                            num_scaleup_ranks=scaleup,
+                            num_scaleup_jetties=scaleup_jetties,
+                            num_scaleout_jetties=scaleout_jetties,
+                            sequential=seq,
+                            num_timeout_cycles=100000000000,
+                            wait_completion=wait_comp,
+                        )
+                        barrier_count += 1
             # FP8 MX (256B hidden, 4 sf packs) + BF16 (512B hidden, 0 sf packs)
             for hidden_bytes, sf_packs in ((ENGRAM_HEAD_DIM, ENGRAM_HEAD_DIM // 64), (ENGRAM_HEAD_DIM * 2, 0)):
                 for max_toks in max_toks_list:
@@ -119,8 +122,8 @@ def main() -> int:
     p.add_argument("--num-vec", type=int, default=64)
     p.add_argument(
         "--core-configs",
-        default="32:64,36:72",
-        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72')",
+        default="32:64,36:72,28:56",
+        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72,28:56')",
     )
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--worker", action="store_true")
@@ -156,22 +159,31 @@ def main() -> int:
             check=True,
         )
 
-    expected_engram = sum(
+    expected_engram_per_cfg = sum(
         len(max_toks_list) * 2 * (2 if scaleup == dp_size else 1)
         for dp_size, max_toks_list in ENGRAM_DP_MAX_TOKENS.items()
         for scaleup in SCALEUP_RANKS
         if scaleup <= dp_size
     )
-    expected_barrier = sum(
-        2
+    # 0-scaleup-jetty barriers with scaleup==dp_size are shared across core_configs;
+    # all other barriers (and all engram_fetch kernels) vary with num_vec.
+    unique_vecs = len({vec for _aic, vec in core_configs})
+    shared_barriers = sum(
+        2 for dp_size in ENGRAM_DP_MAX_TOKENS for scaleup in SCALEUP_RANKS if scaleup == dp_size
+    )
+    per_vec_barriers = sum(
+        4 + (0 if scaleup == dp_size else 2)
         for dp_size in ENGRAM_DP_MAX_TOKENS
         for scaleup in SCALEUP_RANKS
         if scaleup <= dp_size
     )
-    expected_per_cfg = expected_engram + expected_barrier
+    expected_total = unique_vecs * (expected_engram_per_cfg + per_vec_barriers) + shared_barriers
     kernels = sorted(p.parent.name for p in cache_dir.glob("cache/*/.committed"))
-    if len(kernels) < expected_per_cfg:
-        raise RuntimeError(f"Expected at least {expected_per_cfg} committed DeepEP kernels in {cache_dir}, found {len(kernels)}")
+    if len(kernels) < expected_total:
+        raise RuntimeError(
+            f"Expected at least {expected_total} committed DeepEP kernels across {unique_vecs} vec config(s) "
+            f"in {cache_dir}, found {len(kernels)}"
+        )
     for name in kernels:
         ko = cache_dir / "cache" / name / "kernel.o"
         if not ko.is_file() or ko.stat().st_size == 0:

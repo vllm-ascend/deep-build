@@ -236,7 +236,8 @@ def _build_tasks(candidate_blocks_py: Path, *, num_aicore: int, num_vec: int) ->
     # 3. Candidate blocks (DeepInfer asc/candidate_blocks.py)
     cb = _load_candidate_blocks(candidate_blocks_py)
     for block_size in (8, 16):
-        tasks.append(("candidate_blocks", lambda bs=block_size: cb.candidate_block_max_tl(139264, bs)))
+        for max_model_len in (139264, 163840):
+            tasks.append(("candidate_blocks", lambda ml=max_model_len, bs=block_size: cb.candidate_block_max_tl(ml, bs)))
         tasks.append(("candidate_blocks", lambda bs=block_size: cb.get_candidate_compact_lens_tl(2048, bs)))
         for has_offset in (False, True):
             tasks.append(
@@ -466,8 +467,8 @@ def main() -> int:
     p.add_argument("--num-vec", type=int, default=64)
     p.add_argument(
         "--core-configs",
-        default="32:64,36:72",
-        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72')",
+        default="32:64,36:72,28:56",
+        help="Comma-separated aicore:vec_core pairs to precompile into the same cache (e.g. '32:64,36:72,28:56')",
     )
     p.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 16))
     p.add_argument("--worker-index", type=int, default=None, help=argparse.SUPPRESS)
@@ -508,21 +509,9 @@ def main() -> int:
             f"Precompiling DSV4.1 TileLang kernels for ({aic} AICore / {vec} VecCore) into {cache_dir} (workers={workers})...",
             flush=True,
         )
-        if workers == 1:
-            os.environ["TILELANG_CACHE_DIR"] = str(cache_dir)
-            dg_tmp = Path("/tmp/dg_tilelang_dummy")
-            dg_tmp.mkdir(parents=True, exist_ok=True)
-            os.environ.setdefault("DG_JIT_CACHE_DIR", str(dg_tmp))
-            _setup_offline_ascend(aic)
-            part = _run_shard(
-                candidate_blocks_py,
-                num_aicore=aic,
-                num_vec=vec,
-                worker_index=0,
-                num_workers=1,
-            )
-        else:
-            part = _run_parallel(args, cache_dir, candidate_blocks_py, workers, num_aicore=aic, num_vec=vec)
+        # Always run each core config in fresh worker subprocess(es) so DeepGEMM's
+        # one-shot offline DeviceProperties singleton never leaks across configs.
+        part = _run_parallel(args, cache_dir, candidate_blocks_py, workers, num_aicore=aic, num_vec=vec)
         for grp, cnt in part.items():
             counts[grp] = counts.get(grp, 0) + cnt
     elapsed = perf_counter() - started

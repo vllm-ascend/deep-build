@@ -1,0 +1,1652 @@
+diff --git a/csrc/apis/experimental.hpp b/csrc/apis/experimental.hpp
+index 84f9093..3fd642a 100644
+--- a/csrc/apis/experimental.hpp
++++ b/csrc/apis/experimental.hpp
+@@ -9,6 +9,7 @@ namespace deep_gemm::experimental {
+ 
+ static void register_apis(pybind11::module_& m) {
+     auto submodule = m.def_submodule("experimental", "Experimental kernels without stability guarantees");
++    submodule.attr("_wv_o_supported_ai_cores") = pybind11::make_tuple(28, 32, 36);
+ 
+     submodule.def("v41f_qkv_lora", &v41f_qkv_lora, pybind11::arg("x"), pybind11::arg("qkv_weight"), pybind11::arg("q_b_weight"),
+                   pybind11::arg("q_norm_weight"), pybind11::arg("kv_norm_weight"), pybind11::arg("positions"), pybind11::arg("cos_sin"),
+diff --git a/csrc/apis/mega_mhc.hpp b/csrc/apis/mega_mhc.hpp
+index fb3e264..5995636 100644
+--- a/csrc/apis/mega_mhc.hpp
++++ b/csrc/apis/mega_mhc.hpp
+@@ -161,6 +161,7 @@ static void mega_mhc(const torch::Tensor& x,
+ }
+ 
+ static void register_apis(pybind11::module_& m) {
++    m.attr("_mega_mhc_supported_ai_cores") = pybind11::make_tuple(28, 32, 36);
+     m.def("mega_mhc",
+           &mega_mhc,
+           py::arg("x"),
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 883ae1c..1f7d519 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -159,7 +159,8 @@ static void fp8_fp4_mega_moe(
+     const bool& fast_math,
+     const std::optional<torch::Tensor>& rms_weight,
+     const std::optional<float>& rms_eps,
+-    const std::optional<bool>& low_latency
++    const std::optional<bool>& low_latency,
++    const std::optional<int>& num_ai_cores
+ ) {
+     // Config checks
+     const auto [rm, rn, rk] = recipe;
+@@ -176,7 +177,6 @@ static void fp8_fp4_mega_moe(
+     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
+                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
+     const auto num_tokens = static_cast<uint32_t>(y.size(0));
+-    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
+ 
+     // Registered allocations must remain valid until completion
+     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
+@@ -231,6 +231,7 @@ static void fp8_fp4_mega_moe(
+         .rms_eps = rms_eps.value_or(0.0f),
+         .low_latency = low_latency,
+         .routed_fp8 = routed_fp8,
++        .num_ai_cores = num_ai_cores,
+     });
+ }
+ 
+@@ -240,9 +241,8 @@ static void compile_mega_moe_offline(
+     uint32_t num_shared_experts, bool y_is_fp32, bool has_rms_weight,
+     const std::optional<bool>& low_latency,
+     uint32_t base_num_experts = 0, uint32_t base_num_topk = 0,
+-    bool routed_fp8 = false) {
++    bool routed_fp8 = false, const std::optional<int>& num_ai_cores = std::nullopt) {
+     DJ_HOST_ASSERT(runtime->get_dry_run(), "compile_mega_moe_offline requires dry_run=True");
+-    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
+     const auto workspace = [&]() -> layout::Workspace {
+         const auto raw_ws = get_workspace(
+             num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+@@ -270,11 +270,13 @@ static void compile_mega_moe_offline(
+         .rms_eps = 0.0f,
+         .low_latency = low_latency,
+         .routed_fp8 = routed_fp8,
++        .num_ai_cores = num_ai_cores,
+     });
+ }
+ 
+ static void register_apis(py::module_& m) {
+     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
++    m.attr("_mega_moe_supported_ai_cores") = pybind11::make_tuple(28, 32, 36);
+     py::class_<SymmBuffer>(m, "SymmBuffer")
+         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
+              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+@@ -292,14 +294,15 @@ static void register_apis(py::module_& m) {
+           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
+           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
+           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
++          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(),
++          py::arg("low_latency") = py::none(), py::arg("num_ai_cores") = py::none());
+     m.def("compile_mega_moe_offline", &compile_mega_moe_offline,
+           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"),
+           py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"),
+           py::arg("num_shared_experts") = 0, py::arg("y_is_fp32") = false,
+           py::arg("has_rms_weight") = false, py::arg("low_latency") = py::none(),
+           py::arg("base_num_experts") = 0, py::arg("base_num_topk") = 0,
+-          py::arg("routed_fp8") = false);
++          py::arg("routed_fp8") = false, py::arg("num_ai_cores") = py::none());
+ }
+ 
+ } // namespace deep_gemm::mega_moe
+diff --git a/csrc/backends/hccl.hpp b/csrc/backends/hccl.hpp
+index 4ba38fe..6845fc6 100644
+--- a/csrc/backends/hccl.hpp
++++ b/csrc/backends/hccl.hpp
+@@ -1,5 +1,9 @@
+ #pragma once
+ 
++#include <algorithm>
++#include <optional>
++#include <cstdio>
++#include <cstdlib>
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
+@@ -129,8 +133,32 @@ private:
+         uint32_t* layers = nullptr;
+         uint32_t num_layers = 0;
+         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
+-        DJ_HOST_ASSERT(num_layers > 1, "UBMEM requires network layer 1; got {} layers", num_layers);
+-        const uint32_t layer = layers[1];
++        DJ_HOST_ASSERT(num_layers > 0, "No HCCL network layers available");
++        // Copy HCCL-owned storage before further rank-graph queries.
++        std::vector<uint32_t> candidates(layers, layers + num_layers);
++        if (candidates.size() > 1)
++            std::swap(candidates[0], candidates[1]);
++        std::optional<uint32_t> selected_layer;
++        for (const auto candidate : candidates) {
++            bool connected = true;
++            for (uint32_t peer = 0; peer < num_ranks and connected; ++peer) {
++                if (peer == rank_idx) continue;
++                CommLink* links = nullptr;
++                uint32_t count = 0;
++                DG_HCCL_CHECK(HcclRankGraphGetLinks(comm, candidate, rank_idx, peer, &links, &count));
++                bool found = false;
++                for (uint32_t i = 0; i < count; ++i)
++                    found |= links[i].linkAttr.linkProtocol == COMM_PROTOCOL_UB_MEM;
++                connected &= found;
++            }
++            if (connected) { selected_layer = candidate; break; }
++        }
++        DJ_HOST_ASSERT(selected_layer.has_value(), "No network layer provides UBMEM to every peer");
++        const auto layer = *selected_layer;
++        if (std::getenv("DG_TRACE_UBMEM_LAYER") != nullptr) {
++            std::fprintf(stderr, "[DeepGEMM] protocol=UB_MEM rank=%u peers=%u layer=%u\n",
++                         rank_idx, num_ranks - 1, layer);
++        }
+ 
+         std::vector<HcclChannelDesc> descriptors;
+         descriptors.reserve(num_ranks - 1);
+diff --git a/csrc/experimental/v41f_wv_o_proj.hpp b/csrc/experimental/v41f_wv_o_proj.hpp
+index aefb5cb..cda12da 100644
+--- a/csrc/experimental/v41f_wv_o_proj.hpp
++++ b/csrc/experimental/v41f_wv_o_proj.hpp
+@@ -16,7 +16,8 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
+     constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
+     constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
+     constexpr uint32_t kInputSFK = kWvInputDim / MX_SF_DIVISOR, kMidSFK = kMidDim / MX_SF_DIVISOR;
+-    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
++    const auto cores = runtime->get_num_sms();
++    DJ_HOST_ASSERT(cores == 28 || cores >= 32);
+     DJ_HOST_ASSERT(x.first.size(0) > 0);
+     const int64_t m = x.first.size(0);
+     for (const auto& t: {x.first, x.second, wv_weight.first, wv_weight.second, o_weight.first, o_weight.second, y})
+@@ -42,13 +43,20 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
+ 
+     // Instantiate, compile and launch the fused kernel
+     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
+-    const auto code = std::format(R"(
++    const auto code = cores >= 32 ? std::format(R"(
+ #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
+ 
+ using namespace deep_gemm::experimental;
+ static void __instantiate() {{
+     auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel<{}, {}>);
+ }}
++)", block_m, m <= block_m) : std::format(R"(
++#include <deep_gemm/experimental/v41f_wv_o_proj_28core.hpp>
++
++using namespace deep_gemm::experimental;
++static void __instantiate() {{
++    auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_28core_kernel<{}, {}>);
++}}
+ )", block_m, m <= block_m);
+     if (runtime->get_dry_run()) {
+         jit->compile_without_load("v41f_wv_o_proj", code, {}, projection_cache_only);
+@@ -57,7 +65,7 @@ static void __instantiate() {{
+     const auto kernel = jit->compile("v41f_wv_o_proj", code, {}, /*cache_only=*/true);
+     const auto mid = torch::empty({m, kNumGroups, kWvOutputDim}, x.first.options());
+     const auto mid_sf = torch::empty({aligned(m, FRAC_MN), kMidSFK}, x.second.options());
+-    launch_replicated(kernel, {.num_blocks = kNumAICores}, WvOProjArgs{
++    launch_replicated(kernel, {.num_blocks = static_cast<uint32_t>(cores >= 32 ? kNumAICores : 28)}, WvOProjArgs{
+         .x = x.first.data_ptr(), .x_sf = x.second.data_ptr(),
+         .wv = wv_weight.first.data_ptr(), .wv_sf = wv_weight.second.data_ptr(),
+         .o = o_weight.first.data_ptr(), .mid = mid.data_ptr(), .mid_sf = mid_sf.data_ptr(),
+diff --git a/csrc/jit_kernels/mega_mhc.hpp b/csrc/jit_kernels/mega_mhc.hpp
+index 683e6ff..3fac8cc 100644
+--- a/csrc/jit_kernels/mega_mhc.hpp
++++ b/csrc/jit_kernels/mega_mhc.hpp
+@@ -18,29 +18,30 @@ static int get_epilogue_block_m(int64_t shape_m) {
+     return shape_m <= 96 ? 8 : 16;
+ }
+ 
+-static uint32_t get_norm_block_h(int64_t shape_m, int64_t shape_h, int epilogue_block_m) {
++static uint32_t get_norm_block_h(int64_t shape_m, int64_t shape_h, int epilogue_block_m, layout::mega_mhc::CoreGeometry geometry) {
+     using namespace layout::mega_mhc;
+ 
+     const auto num_mix_tasks = ceil_div(shape_m, epilogue_block_m);
+     const auto num_norm_tasks = num_mix_tasks * (shape_h / 1024);
+     // Use H1024 when Norm/Quant and Mix fit on separate AIVs
+-    if (num_norm_tasks + num_mix_tasks <= kNumAIVCores)
++    if (num_norm_tasks + num_mix_tasks <= geometry.num_aivs())
+         return 1024;
+     return shape_h <= 8192 ? shape_h / 4 : (shape_h % 2048 == 0 ? 2048 : 1024);
+ }
+ 
+ // Use M16 only when it balances AIC work and Norm/Quant fits one wave
+-static uint32_t get_main_block_m(int64_t shape_m, int64_t shape_h, int epilogue_block_m, uint32_t norm_block_h) {
++static uint32_t get_main_block_m(int64_t shape_m, int64_t shape_h, int epilogue_block_m, uint32_t norm_block_h,
++                                 layout::mega_mhc::CoreGeometry geometry) {
+     using namespace layout::mega_mhc;
+ 
+     const auto num_epilogue_tasks = ((shape_m + epilogue_block_m - 1) / epilogue_block_m) * (shape_h / norm_block_h);
+     // Keep M32 when Norm/Quant needs more than one AIV wave
+-    if (num_epilogue_tasks > kNumAIVCores)
++    if (num_epilogue_tasks > geometry.num_aivs())
+         return BLOCK_M;
+ 
+     // Count valid rows on the busiest AIC, including the partial final block
+     const auto max_rows_per_aic = [&](int64_t block_m) {
+-        const auto rows_per_chunk = kNumAICoresPerSplit * block_m;
++        const auto rows_per_chunk = geometry.cores_per_split() * block_m;
+         return shape_m / rows_per_chunk * block_m + std::min(shape_m % rows_per_chunk, block_m);
+     };
+     return max_rows_per_aic(BLOCK_M) - max_rows_per_aic(BLOCK_M / 2) >= BLOCK_M / 2 ? BLOCK_M / 2 : BLOCK_M;
+@@ -65,17 +66,19 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
+     const auto shape_h = x.size(1);
+     const bool is_sf_row_major = y_sf.has_value() && y_sf->stride(1) == 1;
+     const c10::OptionalDeviceGuard device_guard(x.is_meta() ? std::nullopt : std::make_optional(x.device()));
+-    const uint32_t num_ai_cores = runtime->get_num_sms();
+-    DJ_HOST_ASSERT(num_ai_cores >= kNumAICores);
++    const uint32_t device_ai_cores = runtime->get_num_sms();
++    const uint32_t num_ai_cores = device_ai_cores >= kNumAICores ? kNumAICores : device_ai_cores;
++    const CoreGeometry geometry{num_ai_cores};
++    DJ_HOST_ASSERT(geometry.supported(), "Mega mHC supports 28, 32 or 36 AI cores, got {}", device_ai_cores);
+     const int epilogue_block_m = get_epilogue_block_m(shape_m);
+-    const uint32_t norm_block_h = get_norm_block_h(shape_m, shape_h, epilogue_block_m);
++    const uint32_t norm_block_h = get_norm_block_h(shape_m, shape_h, epilogue_block_m, geometry);
+     // Assign Mix from the last AIV if its M blocks and the Norm/Quant H tiles fit on separate cores
+     const auto tasks_per_m_block = 1 + shape_h / norm_block_h;
+-    const bool mix_on_tail_aivs = shape_m <= epilogue_block_m * (kNumAIVCores / tasks_per_m_block);
+-    const uint32_t block_m = get_main_block_m(shape_m, shape_h, epilogue_block_m, norm_block_h);
++    const bool mix_on_tail_aivs = shape_m <= epilogue_block_m * (geometry.num_aivs() / tasks_per_m_block);
++    const uint32_t block_m = get_main_block_m(shape_m, shape_h, epilogue_block_m, norm_block_h, geometry);
+     // Keep one coefficient block per resident M block on the busiest AIC
+-    const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, kNumTokensPerChunk), kNumAICoresPerSplit * block_m);
+-    DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= kNumTokensPerChunk);
++    const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, geometry.tokens_per_chunk()), geometry.cores_per_split() * block_m);
++    DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= geometry.tokens_per_chunk());
+     // Keep early BF16/SF stores independent of the RMS workspace layout
+     const bool split_norm_quant = y_bf16.has_value() and y_fp8.has_value() and mix_on_tail_aivs;
+     const bool full_m_blocks = shape_m % block_m == 0;
+@@ -84,17 +87,17 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
+ 
+ static void __instantiate() {{
+     auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
+-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+-)", shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
++)", num_ai_cores, shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
+         is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"});
++        jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"}, projection_cache_only);
+         return;
+     }
+     const auto kernel = jit->compile("mega_mhc", code, {.optimize_level = "3"});
+ 
+-    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
++    const MegaHCWorkspaceLayout<kNumHCOutputs> workspace_layout(shape_m, geometry.num_k_splits());
+     // Shifted needs intermediate BF16 Y even when only FP8 is requested
+     const uint64_t num_y_bytes = !y_bf16.has_value() ? uint64_t(shape_m) * shape_h * sizeof(uint16_t) : 0;
+     const auto workspace = torch::empty({static_cast<int64_t>(workspace_layout.num_bytes + num_y_bytes)}, x.options().dtype(torch::kByte));
+@@ -102,7 +105,7 @@ static void __instantiate() {{
+         reinterpret_cast<uintptr_t>(workspace.data_ptr()) + workspace_layout.num_bytes;
+     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
+         printf("%s\n", std::format("Mega shifted mHC: M={}, H={}, cores={}, workspace={} bytes",
+-                                   shape_m, shape_h, kNumAICores, workspace_layout.num_bytes + num_y_bytes).c_str());
++                                   shape_m, shape_h, num_ai_cores, workspace_layout.num_bytes + num_y_bytes).c_str());
+ 
+     const MixArgs mix_args{
+         .scales = gm_ptr<float>{3, reinterpret_cast<uintptr_t>(mix_scales.data_ptr())},
+@@ -122,7 +125,7 @@ static void __instantiate() {{
+         .y_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_sf.has_value() ? reinterpret_cast<uintptr_t>(y_sf->data_ptr()) : 0},
+         .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major ? 0 : 1)) : 0u};
+ 
+-    launch_replicated(kernel, {.num_blocks = static_cast<int>(kNumAICores)}, KernelArgs{
++    launch_replicated(kernel, {.num_blocks = static_cast<int>(num_ai_cores)}, KernelArgs{
+         .gm_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(residual.data_ptr())},
+         .gm_fn = gm_ptr<float>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(fn.data_ptr())},
+         .workspace = reinterpret_cast<float*>(workspace.data_ptr()),
+diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
+index 776288f..c84ae4b 100644
+--- a/csrc/jit_kernels/mega_moe.hpp
++++ b/csrc/jit_kernels/mega_moe.hpp
+@@ -21,8 +21,30 @@ struct MegaMoEArgs {
+     float rms_eps;
+     std::optional<bool> low_latency;
+     bool routed_fp8 = false;
++    std::optional<int> num_ai_cores;
+ };
+ 
++static uint32_t resolve_mega_moe_num_ai_cores(int device_num_ai_cores,
++                                              const std::optional<int>& requested_num_ai_cores) {
++    const int max_active_cores = std::min(device_num_ai_cores, static_cast<int>(kNumAICores));
++    DJ_HOST_ASSERT(max_active_cores > 0 and max_active_cores % static_cast<int>(kNumLocalityDomains) == 0);
++    if (requested_num_ai_cores.has_value()) {
++        const int requested = requested_num_ai_cores.value();
++        DJ_HOST_ASSERT(requested > 0 and requested <= max_active_cores and
++                       requested % static_cast<int>(kNumLocalityDomains) == 0,
++                       "num_ai_cores must be a positive even integer not exceeding active AI cores");
++        return static_cast<uint32_t>(requested);
++    }
++    const int env_num_ai_cores = deep_jit::get_env<int>("DG_MEGA_MOE_NUM_AI_CORES");
++    if (env_num_ai_cores > 0) {
++        DJ_HOST_ASSERT(env_num_ai_cores <= max_active_cores and
++                       env_num_ai_cores % static_cast<int>(kNumLocalityDomains) == 0,
++                       "DG_MEGA_MOE_NUM_AI_CORES must be a positive even integer not exceeding active AI cores");
++        return static_cast<uint32_t>(env_num_ai_cores);
++    }
++    return static_cast<uint32_t>(max_active_cores);
++}
++
+ static void launch_mega_moe(const MegaMoEArgs& args) {
+     const auto& workspace = args.workspace;
+     const auto& config = workspace.config;
+@@ -40,11 +62,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
+         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
+                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
+     }
++    const auto num_ai_cores = resolve_mega_moe_num_ai_cores(runtime->get_num_sms(), args.num_ai_cores);
+     const auto code = std::format(R"(
+ #include <deep_gemm/mega_moe.hpp>
+ 
+ static void __instantiate() {{
+-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+ 
+ )",
+@@ -52,7 +75,7 @@ static void __instantiate() {{
+         config.num_topk, config.hidden, config.intermediate_hidden,
+         is_low_latency, workspace.num_max_progress_blocks,
+         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
+-        args.rms_weight != nullptr, args.routed_fp8);
++        args.rms_weight != nullptr, args.routed_fp8, num_ai_cores);
+     if (runtime->get_dry_run()) {
+         jit->compile_without_load("mega_moe", code, {}, projection_cache_only);
+         return;
+@@ -60,7 +83,7 @@ static void __instantiate() {{
+     const auto kernel = jit->compile("mega_moe", code);
+ 
+     const auto stream = get_current_npu_stream();
+-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
++    jit->launch(kernel, {.stream = stream, .num_blocks = static_cast<int>(num_ai_cores)},
+                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
+                 args.sym_buffer, args.rms_weight, args.rms_eps);
+ }
+diff --git a/deep_gemm/include/deep_gemm/comm/mega_moe.hpp b/deep_gemm/include/deep_gemm/comm/mega_moe.hpp
+index 32472c9..820e3ab 100644
+--- a/deep_gemm/include/deep_gemm/comm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/comm/mega_moe.hpp
+@@ -93,7 +93,7 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
+ } while (false)
+ 
+ // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
+-template <const auto& kWorkspace, bool kLowLatency>
++template <const auto& kWorkspace, bool kLowLatency, uint32_t kNumCores = kNumAICores>
+ __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
+ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
+                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+@@ -101,7 +101,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
+     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
+     // Cover destination ranks and one expert per sending thread group, within the core budget.
+-    const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
++    const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumCores);
+     const uint32_t thread_idx = threadIdx.x;
+ 
+     if (core_idx < num_metadata_cores) {
+@@ -201,7 +201,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+ 
+     // Retire outgoing counts while the first warp builds incoming prefixes.
+     uint32_t num_contributed_m_blocks = 0;
+-    for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
++    for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumCores) {
+         const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
+         uint32_t carry = 0, num_src_ranks = 0;
+         for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
+@@ -245,7 +245,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+     if (thread_idx == 0) {
+         const auto routed_m_block_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(kWorkspace.routed_m_block_count.get_ptr(buffer));
+         uint32_t packed_count;
+-        DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumAICores) * layout::kCountArrivalBit,
++        DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumCores) * layout::kCountArrivalBit,
+             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
+     }
+ 
+@@ -269,7 +269,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
+             const uint32_t num_m_fracs = simt::ceil_div(num_expert_tokens, FRAC_MN);
+             const uint32_t num_m_fracs_per_block = num_m_fracs / num_expert_m_blocks;
+             const uint32_t num_larger_m_blocks = num_m_fracs % num_expert_m_blocks;
+-            for (uint32_t m_idx = threadIdx.x * kNumAICores + core_idx; m_idx < num_expert_tokens; m_idx += layout::kNumDispatchThreads * kNumAICores) {
++            for (uint32_t m_idx = threadIdx.x * kNumCores + core_idx; m_idx < num_expert_tokens; m_idx += layout::kNumDispatchThreads * kNumCores) {
+                 const uint32_t m_frac_idx = m_idx / FRAC_MN;
+                 const uint32_t expert_m_block_idx = m_frac_idx < num_larger_m_blocks * (num_m_fracs_per_block + 1) ?
+                     m_frac_idx / (num_m_fracs_per_block + 1) : (m_frac_idx - num_larger_m_blocks) / num_m_fracs_per_block;
+diff --git a/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj.hpp b/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj.hpp
+index 5dae717..b8dd9ca 100644
+--- a/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj.hpp
++++ b/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj.hpp
+@@ -27,6 +27,7 @@ inline constexpr uint32_t kWvL1BSlotBase = 0, kOL1BSlotBase = 4, kOPrefetchStart
+ inline constexpr uint32_t kWvEpilogueSlot = 9, kSelfMidReadySlot = 11, kMidStoredSlot = 13, kODrainSlot = 15;
+ 
+ // Quantize BF16 Wv activations into padded NZ FP8 columns and contiguous MX-NZ scales
++template <bool kMaxExponent = false>
+ __simd_vf__ inline void vf_quantize_mid(__ubuf__ bfloat16_t* values, __ubuf__ uint8_t* output_nz,
+                                         __ubuf__ uint16_t* output_sf, uint32_t num_rows) {
+     constexpr uint32_t kVectorLenB16 = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+@@ -60,7 +61,17 @@ __simd_vf__ inline void vf_quantize_mid(__ubuf__ bfloat16_t* values, __ubuf__ ui
+ 
+         asc_max(maxima, abs_even, abs_odd, mask_b16);
+         asc_reduce_max_datablock(maxima, maxima, mask_b16);
+-        math::get_ue8m0_sf_exp<float8_e4m3_t>(maxima);
++        if constexpr (kMaxExponent) {
++            // Match the native DeepSeek WoB MXFP8 scale_alg=0. Discard the
++            // BF16 mantissa without the carry used by the CEIL quantizer.
++            constexpr uint16_t kExponentOffset = 8u << 7;
++            constexpr uint16_t kMinimum = (math::kMinFP8SFExponent + 8u) << 7;
++            asc_max_scalar(maxima, maxima, kMinimum, mask_b16);
++            asc_add_scalar(maxima, maxima, static_cast<uint16_t>(-kExponentOffset), mask_b16);
++            asc_shiftright_scalar(maxima, maxima, 7, mask_b16);
++        } else {
++            math::get_ue8m0_sf_exp<float8_e4m3_t>(maxima);
++        }
+         vector_uint8_t sf_bytes;
+         asc_pack_to_low(sf_bytes, maxima);
+         vector_uint16_t sf_store_indices;
+@@ -80,6 +91,19 @@ __simd_vf__ inline void vf_quantize_mid(__ubuf__ bfloat16_t* values, __ubuf__ ui
+         asc_bfloat162float_v2(y[2], even, mask_b16);
+         asc_bfloat162float_v2(y[3], odd, mask_b16);
+ 
++        if constexpr (kMaxExponent) {
++            // MAX_EXPONENT can scale finite inputs beyond E4M3's finite range.
++            // Use constant lane indices to avoid spilling vector registers.
++            const auto m32 = asc_create_mask_b32(PAT_ALL);
++            asc_max_scalar(y[0], y[0], -448.0f, m32);
++            asc_min_scalar(y[0], y[0], 448.0f, m32);
++            asc_max_scalar(y[1], y[1], -448.0f, m32);
++            asc_min_scalar(y[1], y[1], 448.0f, m32);
++            asc_max_scalar(y[2], y[2], -448.0f, m32);
++            asc_min_scalar(y[2], y[2], 448.0f, m32);
++            asc_max_scalar(y[3], y[3], -448.0f, m32);
++            asc_min_scalar(y[3], y[3], 448.0f, m32);
++        }
+         vector_fp8_e4m3fn_t fp8[4];
+         auto& fp8_u8 = reinterpret_cast<vector_uint8_t(&)[4]>(fp8);
+         vector_uint8_t quantized_fp8;
+diff --git a/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj_28core.hpp b/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj_28core.hpp
+new file mode 100644
+index 0000000..d201265
+--- /dev/null
++++ b/deep_gemm/include/deep_gemm/experimental/v41f_wv_o_proj_28core.hpp
+@@ -0,0 +1,538 @@
++#pragma once
++
++#include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
++
++#ifdef DG_DEVICE_CODE
++namespace deep_gemm::experimental {
++
++// High-performance 28-core fused Wv + O projection for one tile of up to BLOCK_M rows.
++// - Eliminates dual 2-wave stalls (32 tiles on 28 cores) and the second kernel launch.
++// - Wv (8 groups x 1024 cols = 64 half-tiles of 128 cols):
++//     * Pass 0 (all 28 cores): cores 0..27 compute groups 0..6 (28 x 256 cols = K-blocks 0..27).
++//     * Pass 1 (cores 20..27 only): 8 cores compute group 7 (8 x 128 cols = K-blocks 28..31).
++// - O (5120 cols):
++//     * Cores 0..19 compute 192 cols each (3840 cols); cores 20..27 compute 160 cols each (1280 cols).
++//     * Total per-core work: cores 0..19 = Wv(256)+O(192) (2.50 MB), cores 20..27 = Wv(384)+O(160) (2.75 MB).
++// - Staggered 2-barrier sync:
++//     * Barrier 0 after Pass 0 lets cores 0..19 immediately compute O steps 0..27 (K-blocks 0..27)
++//       while cores 20..27 finish Pass 1 (128 cols) and release Barrier 1 before step 28 (K-blocks 28..31).
++template <uint32_t BLOCK_M, bool kSingleTile>
++__aicore__ __forceinline__ void v41f_wv_o_proj_28core_body(const WvOProjArgs& args, bool first_tile) {
++    static_assert(BLOCK_M > 0 and BLOCK_M <= 256 and BLOCK_M % FRAC_MN == 0);
++    const auto& [x, x_sf, wv, wv_sf, o, mid, mid_sf, shape_m, x_sf_stride, o_sf, y] = args;
++
++    constexpr uint32_t kPhysicalCores = 28, kFastCores = 20;
++    constexpr uint32_t BLOCK_N_WV = 256, MAD_N_WV = 128;
++    constexpr uint32_t MAX_BLOCK_N_O = 192, SLOW_BLOCK_N_O = 160;
++    constexpr uint32_t BLOCK_K = 256, MAD_K = 128, FRAC_K = get_frac_k<uint8_t>();
++    constexpr uint32_t kNumWvKBlocks = kWvInputDim / BLOCK_K, kNumOKBlocks = kMidDim / BLOCK_K;
++    constexpr uint32_t kNumL0Stages = 2, kNumWvSFStages = 2, kNumWvSFKBlocks = 4;
++    constexpr uint32_t kNumWvNBlocks = kWvOutputDim / BLOCK_N_WV;
++    constexpr uint32_t kBlockSFK = BLOCK_K / MX_SF_DIVISOR, kMadSFK = MAD_K / MX_SF_DIVISOR;
++    constexpr uint32_t kChunkWvSFK = kNumWvSFKBlocks * kBlockSFK;
++    constexpr uint32_t kWvShapeSFK = kWvInputDim / MX_SF_DIVISOR, kOShapeSFK = kMidDim / MX_SF_DIVISOR;
++    constexpr uint32_t kNumL1StagesWv = 3, kNumL1StagesO = 4;
++    constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
++    // Reuse both projection matrices across M tiles.
++    constexpr auto kL2CtrlB = kSingleTile ? asc_load_l2_cache_mode::NOTALLOC_KEEP
++                                        : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
++    constexpr auto kL2CtrlStore = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
++
++    const uint32_t core_idx = block_idx;
++    const bool has_pass1 = core_idx >= kFastCores;
++    const uint32_t actual_m = shape_m;
++    const uint32_t group0 = core_idx / kNumWvNBlocks;
++    const uint32_t wv_n0 = (core_idx % kNumWvNBlocks) * BLOCK_N_WV;
++    const uint32_t wv_n1 = has_pass1 ? (core_idx - kFastCores) * MAD_N_WV : 0u;
++    const uint32_t actual_o_n = has_pass1 ? SLOW_BLOCK_N_O : MAX_BLOCK_N_O;
++    const uint32_t actual_half_no = actual_o_n / 2;
++    const uint32_t o_n_idx = has_pass1 ? (kFastCores * MAX_BLOCK_N_O + (core_idx - kFastCores) * SLOW_BLOCK_N_O)
++                                       : (core_idx * MAX_BLOCK_N_O);
++    // Accumulate WoB in ascending K order on every core. The two
++    // producer barriers still split the first 28 blocks from the tail.
++    const gm_ptr<float8_e4m3_t, Major::K> gm_a_wv(uint64_t(kNumGroups) * kWvInputDim, reinterpret_cast<uintptr_t>(x), kWvInputDim);
++    const gm_ptr<float8_e4m3_t, Major::K> gm_b_wv(kWvInputDim, reinterpret_cast<uintptr_t>(wv), uint64_t(kWvOutputDim) * kWvInputDim);
++    const gm_ptr<int16_t, Major::MN> gm_sfa_wv(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kWvShapeSFK);
++    const gm_ptr<int16_t, Major::MN> gm_sfb_wv(kWvOutputDim, reinterpret_cast<uintptr_t>(wv_sf), uint64_t(kWvOutputDim) * kWvShapeSFK);
++    const gm_ptr<float8_e4m3_t, Major::K> gm_b_o(kMidDim, reinterpret_cast<uintptr_t>(o));
++    const gm_ptr<int16_t, Major::MN> gm_sfb_o(kHidden, reinterpret_cast<uintptr_t>(o_sf));
++    const gm_ptr<bfloat16_t, Major::K> gm_y(kHidden, reinterpret_cast<uintptr_t>(y));
++
++    // L1 partition: pin O B-scales at 0 (48 KiB max), share remaining 464 KiB between Wv and O
++    constexpr l1_ptr<int16_t> l1_sfb_o(MAX_BLOCK_N_O, kOShapeSFK, 0);
++    constexpr l1_ptr<float8_e4m3_t, Major::K> l1a_wv(BLOCK_M, BLOCK_K, l1_sfb_o.offset(1));
++    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b_wv(BLOCK_N_WV, BLOCK_K, l1a_wv.offset(kNumL1StagesWv));
++    constexpr l1_ptr<int16_t> l1_sfa_wv(BLOCK_M, kChunkWvSFK, l1b_wv.offset(kNumL1StagesWv));
++    constexpr l1_ptr<int16_t> l1_sfb_wv(BLOCK_N_WV, kChunkWvSFK, l1_sfa_wv.offset(kNumWvSFStages));
++
++    constexpr l1_ptr<int16_t> l1_sfa_o(BLOCK_M, kBlockSFK, l1_sfb_o.offset(1));
++    constexpr l1_ptr<float8_e4m3_t, Major::K> l1a_o(BLOCK_M, BLOCK_K, l1_sfa_o.offset(kNumL1StagesO));
++    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b_o(MAX_BLOCK_N_O, BLOCK_K, l1a_o.offset(kNumL1StagesO));
++    static_assert(l1_sfb_wv.offset(kNumWvSFStages) <= L1SizeBytes and l1b_o.offset(kNumL1StagesO) <= L1SizeBytes, "L1 overflow");
++
++    constexpr l0a_ptr<float8_e4m3_t> l0a(BLOCK_M, MAD_K);
++    constexpr l0b_ptr<float8_e4m3_t> l0b_wv(MAD_N_WV, MAD_K);
++    constexpr l0b_ptr<float8_e4m3_t> l0b_o(MAX_BLOCK_N_O, MAD_K);
++    constexpr l0c_ptr<float> l0c_wv(BLOCK_M, MAD_N_WV);
++    constexpr l0c_ptr<float> l0c_o(BLOCK_M, MAX_BLOCK_N_O);
++    static_assert(l0a.offset(kNumL0Stages) <= L0ASizeBytes and l0b_wv.offset(kNumL0Stages) <= L0BSizeBytes and l0b_o.offset(kNumL0Stages) <= L0BSizeBytes);
++    static_assert(l0c_wv.offset(BLOCK_N_WV / MAD_N_WV) <= L0CSizeBytes and l0c_o.offset(1) <= L0CSizeBytes);
++
++    // UB partition: disjoint Wv/epilogue [0, kORegionBase) and O-weight staging above kORegionBase
++    constexpr uint32_t kHalfNWv = BLOCK_N_WV / 2, kMaxHalfNO = MAX_BLOCK_N_O / 2;
++    constexpr uint32_t kEpiM = aligned(BLOCK_M / 2, FRAC_MN);
++    // Use the same aligned split for both AIVs and FIX. The second AIV
++    // must still participate in synchronization when it owns no rows.
++    const uint32_t split_m = aligned(ceil_div(actual_m, 2u), FRAC_MN);
++    constexpr uint32_t kNumEpiStages = 2, kNumWvStagesUB = 1;
++    constexpr uint32_t kNumORawStages = 2, kNumONZStages = 3;
++    constexpr ub_ptr<bfloat16_t> ub_epi_bf16(kEpiM, MAD_N_WV, 0);
++    constexpr ub_ptr<uint8_t> ub_epi_nz(MAD_N_WV / FRAC_K, (kEpiM + 1) * FRAC_K, ub_epi_bf16.offset(kNumEpiStages));
++    constexpr ub_ptr<uint16_t> ub_epi_sf(kEpiM / FRAC_MN, 2 * FRAC_MN, ub_epi_nz.offset(kNumEpiStages));
++    constexpr ub_ptr<uint8_t> ub_wv_raw(kHalfNWv, BLOCK_K, 0);
++    constexpr ub_ptr<uint8_t> ub_wv_nz(BLOCK_K / FRAC_K, (kHalfNWv + 1) * FRAC_K, ub_wv_raw.offset(kNumWvStagesUB));
++    constexpr uint32_t kEpiUBEnd = ub_epi_sf.offset(kNumEpiStages), kWvUBEnd = ub_wv_nz.offset(kNumWvStagesUB);
++    constexpr uint32_t kORegionBase = aligned(kEpiUBEnd > kWvUBEnd ? kEpiUBEnd : kWvUBEnd, uint32_t(sizeof(vector_uint8_t)));
++    constexpr ub_ptr<uint8_t> ub_o_raw(kMaxHalfNO, BLOCK_K, kORegionBase);
++    constexpr ub_ptr<uint8_t> ub_o_nz(BLOCK_K / FRAC_K, (kMaxHalfNO + 1) * FRAC_K, ub_o_raw.offset(kNumORawStages));
++    static_assert(ub_o_nz.offset(kNumONZStages) <= UBSizeBytes, "UB overflow");
++
++    if ASCEND_IS_AIC {
++        asc_set_mmad_direction_n();
++
++        constexpr uint32_t kOSFBEvent = kNumL1StagesWv + kNumWvSFStages;
++        static_assert(kOSFBEvent > kNumL1StagesO and kOSFBEvent < kNumPipeEvents);
++        constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kWvL1Full{0}, kWvSFFull{kNumL1StagesWv}, kOSFBFull{kOSFBEvent};
++        constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kWvL1Empty{0}, kWvSFEmpty{kNumL1StagesWv};
++        constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kOL1Full{0};
++        constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kOL1Empty{0};
++        constexpr PipeEvent<PIPE_MTE1, PIPE_M> kL0Full{0};
++        constexpr PipeEvent<PIPE_M, PIPE_MTE1> kL0Empty{0};
++
++        const auto wait_mid_stage = [&]<pipe_t kPipe>(uint32_t slot_base, uint32_t half_idx) __aicore__ {
++            wait_intra_block(kPipe, 0, slot_base + half_idx);
++            wait_intra_block(kPipe, 1, slot_base + half_idx);
++        };
++
++        notify<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
++        notify<PIPE_MTE1, PIPE_MTE2, kNumL1StagesWv>(kWvL1Empty);
++        notify<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
++        set_intra_blocks<PIPE_MTE1, 1, kWvL1BSlotBase>(0);
++        set_intra_blocks<PIPE_MTE1, 1, kWvL1BSlotBase>(1);
++
++        const l1_ptr<int16_t> l1_sfb_o_cur(actual_o_n, kOShapeSFK, 0);
++        const auto start_o_prefetch = [&]() __aicore__ {
++            // AIVs stream O weights on every tile. Only the O weight scales
++            // persist in the reserved L1 prefix for the entire invocation.
++            set_intra_block(PIPE_MTE2, 0, kOPrefetchStartSlot);
++            set_intra_block(PIPE_MTE2, 1, kOPrefetchStartSlot);
++            if (first_tile) {
++                copy_gm_to_l1_mx(l1_sfb_o_cur, gm_sfb_o.index(o_n_idx, 0), actual_o_n, kOShapeSFK, kL2CtrlB);
++                notify<PIPE_MTE2, PIPE_MTE1>(kOSFBFull);
++            }
++        };
++
++        // Wv Pass 0: all 28 cores compute 256 cols (groups 0..6)
++        {
++            const auto a_wv = gm_a_wv.batch(group0).index(0, 0);
++            const auto sfa_wv = gm_sfa_wv.batch(group0).index(0, 0);
++            const auto b_wv = gm_b_wv.batch(group0).index(wv_n0, 0);
++            const auto sfb_wv = gm_sfb_wv.batch(group0).index(wv_n0, 0);
++
++            for (uint32_t k_block_idx = 0; k_block_idx < kNumWvKBlocks; ++ k_block_idx) {
++                const uint32_t k_idx = k_block_idx * BLOCK_K;
++                const uint32_t l1_stage_idx = k_block_idx % kNumL1StagesWv;
++                const uint32_t k_within_chunk = k_block_idx % kNumWvSFKBlocks;
++                const uint32_t wv_sf_stage_idx = (k_block_idx / kNumWvSFKBlocks) % kNumWvSFStages;
++                const bool aiv_b = k_block_idx == 0;
++
++                wait<PIPE_MTE1, PIPE_MTE2>(kWvL1Empty, l1_stage_idx);
++                copy_gm_to_l1(l1a_wv[l1_stage_idx], a_wv.index(0, k_idx), actual_m, BLOCK_K, kL2CtrlA);
++                if (not aiv_b)
++                    copy_gm_to_l1(l1b_wv[l1_stage_idx], b_wv.index(0, k_idx), BLOCK_N_WV, BLOCK_K, kL2CtrlB);
++                notify<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
++
++                if (k_within_chunk == 0) {
++                    wait<PIPE_MTE1, PIPE_MTE2>(kWvSFEmpty, wv_sf_stage_idx);
++                    copy_gm_to_l1_mx(l1_sfa_wv[wv_sf_stage_idx], sfa_wv.index(0, k_block_idx * kBlockSFK), actual_m, kChunkWvSFK, kL2CtrlA);
++                    copy_gm_to_l1_mx(l1_sfb_wv[wv_sf_stage_idx], sfb_wv.index(0, k_block_idx * kBlockSFK), BLOCK_N_WV, kChunkWvSFK, kL2CtrlB);
++                    notify<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
++                }
++                if (not has_pass1 and k_block_idx == kNumWvKBlocks - 1) {
++                    start_o_prefetch();
++                }
++
++                wait<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
++
++                for (uint32_t n_mad_idx = 0, cd_stage_idx = 0; n_mad_idx < BLOCK_N_WV; n_mad_idx += MAD_N_WV, ++ cd_stage_idx) {
++                    auto l0c_tile = l0c_wv[cd_stage_idx].as_mad_aligned(actual_m, MAD_N_WV);
++                    if (aiv_b)
++                        wait_intra_block(PIPE_MTE1, cd_stage_idx, kWvL1BSlotBase + l1_stage_idx);
++                    if (k_block_idx == kNumWvKBlocks - 1)
++                        wait_mid_stage.template operator()<PIPE_FIX>(kWvEpilogueSlot, cd_stage_idx);
++
++                    for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K; k_mad_idx += MAD_K, ++ l0_stage_idx) {
++                        const auto sf_pair_idx = uint16_t(k_within_chunk * kBlockSFK + k_mad_idx / MX_SF_DIVISOR);
++                        auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, MAD_K);
++                        auto l0b_tile = l0b_wv[l0_stage_idx].as_mad_aligned(MAD_N_WV, MAD_K);
++
++                        wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
++                        if (cd_stage_idx == 0)
++                            copy_l1_to_l0a(l0a_tile, l1a_wv[l1_stage_idx], 0, k_mad_idx);
++                        copy_l1_to_l0b(l0b_tile, l1b_wv[l1_stage_idx], n_mad_idx, k_mad_idx);
++                        if (k_within_chunk == 0 and cd_stage_idx == 0 and k_mad_idx == 0)
++                            wait<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
++                        if (cd_stage_idx == 0)
++                            copy_l1_to_l0a_mx(l0a_tile, l1_sfa_wv[wv_sf_stage_idx], 0, sf_pair_idx, MAD_K);
++                        copy_l1_to_l0b_mx(l0b_tile, l1_sfb_wv[wv_sf_stage_idx], n_mad_idx, sf_pair_idx, MAD_K);
++                        notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
++
++                        wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
++                        mad(l0c_tile, l0a_tile, l0b_tile, actual_m, MAD_N_WV, MAD_K,
++                            (k_block_idx == kNumWvKBlocks - 1 and k_mad_idx + MAD_K >= BLOCK_K) ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
++                            k_block_idx == 0 and k_mad_idx == 0);
++                        notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
++                    }
++
++                    if (k_block_idx == kNumWvKBlocks - 1) {
++                        copy_l0c_to_ub(ub_epi_bf16[cd_stage_idx], l0c_tile, min(actual_m, split_m), MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
++                        set_intra_block(PIPE_FIX, 0, kWvEpilogueSlot + cd_stage_idx);
++                        if (actual_m > split_m)
++                            copy_l0c_to_ub(ub_epi_bf16[cd_stage_idx], l0c_tile.offset_nz_m(split_m), actual_m - split_m, MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
++                        set_intra_block(PIPE_FIX, 1, kWvEpilogueSlot + cd_stage_idx);
++                    }
++                }
++
++                notify<PIPE_MTE1, PIPE_MTE2>(kWvL1Empty, l1_stage_idx);
++                if (k_within_chunk + 1 == kNumWvSFKBlocks)
++                    notify<PIPE_MTE1, PIPE_MTE2>(kWvSFEmpty, wv_sf_stage_idx);
++            }
++        }
++        wait<PIPE_MTE1, PIPE_MTE2, kNumL1StagesWv>(kWvL1Empty);
++        wait<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
++
++        // Pass 0 mid store handshake -> Barrier 0 arrive (all 28 cores publish K-blocks 0..27)
++        if (not has_pass1) {
++            // Fast cores release O L1B slots before waiting on mid/barrier so AIV can immediately begin staging O weights
++            set_intra_blocks<PIPE_MTE1, kNumL1StagesO, kOL1BSlotBase>(0);
++            set_intra_blocks<PIPE_MTE1, kNumL1StagesO, kOL1BSlotBase>(1);
++        }
++        wait_mid_stage.template operator()<PIPE_MTE2>(kMidStoredSlot, 0);
++        wait_mid_stage.template operator()<PIPE_MTE2>(kMidStoredSlot, 1);
++        asc_sync_inter_arrive(PIPE_MTE2, 0);
++
++        if (has_pass1) {
++            // Wv Pass 1: cores 20..27 compute 128 cols of group 7 (K-blocks 28..31)
++            notify<PIPE_MTE1, PIPE_MTE2, kNumL1StagesWv>(kWvL1Empty);
++            notify<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
++
++            const auto a_wv = gm_a_wv.batch(7u).index(0, 0);
++            const auto sfa_wv = gm_sfa_wv.batch(7u).index(0, 0);
++            const auto b_wv = gm_b_wv.batch(7u).index(wv_n1, 0);
++            const auto sfb_wv = gm_sfb_wv.batch(7u).index(wv_n1, 0);
++
++            for (uint32_t k_block_idx = 0; k_block_idx < kNumWvKBlocks; ++ k_block_idx) {
++                const uint32_t k_idx = k_block_idx * BLOCK_K;
++                const uint32_t l1_stage_idx = k_block_idx % kNumL1StagesWv;
++                const uint32_t k_within_chunk = k_block_idx % kNumWvSFKBlocks;
++                const uint32_t wv_sf_stage_idx = (k_block_idx / kNumWvSFKBlocks) % kNumWvSFStages;
++                const l1_ptr<float8_e4m3_t, Major::K> l1b_p1(MAD_N_WV, BLOCK_K, l1b_wv[l1_stage_idx].addr);
++                const l1_ptr<int16_t> l1_sfb_p1(MAD_N_WV, kChunkWvSFK, l1_sfb_wv[wv_sf_stage_idx].addr);
++
++                wait<PIPE_MTE1, PIPE_MTE2>(kWvL1Empty, l1_stage_idx);
++                copy_gm_to_l1(l1a_wv[l1_stage_idx], a_wv.index(0, k_idx), actual_m, BLOCK_K, kL2CtrlA);
++                copy_gm_to_l1(l1b_p1, b_wv.index(0, k_idx), MAD_N_WV, BLOCK_K, kL2CtrlB);
++                notify<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
++
++                if (k_within_chunk == 0) {
++                    wait<PIPE_MTE1, PIPE_MTE2>(kWvSFEmpty, wv_sf_stage_idx);
++                    copy_gm_to_l1_mx(l1_sfa_wv[wv_sf_stage_idx], sfa_wv.index(0, k_block_idx * kBlockSFK), actual_m, kChunkWvSFK, kL2CtrlA);
++                    copy_gm_to_l1_mx(l1_sfb_p1, sfb_wv.index(0, k_block_idx * kBlockSFK), MAD_N_WV, kChunkWvSFK, kL2CtrlB);
++                    notify<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
++                }
++                if (k_block_idx == kNumWvKBlocks - 1) {
++                    start_o_prefetch();
++                }
++
++                wait<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
++                auto l0c_tile = l0c_wv[0].as_mad_aligned(actual_m, MAD_N_WV);
++                if (k_block_idx == kNumWvKBlocks - 1)
++                    wait_mid_stage.template operator()<PIPE_FIX>(kWvEpilogueSlot, 0);
++
++                for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K; k_mad_idx += MAD_K, ++ l0_stage_idx) {
++                    const auto sf_pair_idx = uint16_t(k_within_chunk * kBlockSFK + k_mad_idx / MX_SF_DIVISOR);
++                    auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, MAD_K);
++                    auto l0b_tile = l0b_wv[l0_stage_idx].as_mad_aligned(MAD_N_WV, MAD_K);
++
++                    wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
++                    copy_l1_to_l0a(l0a_tile, l1a_wv[l1_stage_idx], 0, k_mad_idx);
++                    copy_l1_to_l0b(l0b_tile, l1b_p1, 0, k_mad_idx);
++                    if (k_within_chunk == 0 and k_mad_idx == 0)
++                        wait<PIPE_MTE2, PIPE_MTE1>(kWvSFFull, wv_sf_stage_idx);
++                    copy_l1_to_l0a_mx(l0a_tile, l1_sfa_wv[wv_sf_stage_idx], 0, sf_pair_idx, MAD_K);
++                    copy_l1_to_l0b_mx(l0b_tile, l1_sfb_p1, 0, sf_pair_idx, MAD_K);
++                    notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
++
++                    wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
++                    mad(l0c_tile, l0a_tile, l0b_tile, actual_m, MAD_N_WV, MAD_K,
++                        (k_block_idx == kNumWvKBlocks - 1 and k_mad_idx + MAD_K >= BLOCK_K) ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
++                        k_block_idx == 0 and k_mad_idx == 0);
++                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
++                }
++
++                if (k_block_idx == kNumWvKBlocks - 1) {
++                    copy_l0c_to_ub(ub_epi_bf16[0], l0c_tile, min(actual_m, split_m), MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 0);
++                    set_intra_block(PIPE_FIX, 0, kWvEpilogueSlot);
++                    if (actual_m > split_m)
++                        copy_l0c_to_ub(ub_epi_bf16[0], l0c_tile.offset_nz_m(split_m), actual_m - split_m, MAD_N_WV, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
++                    set_intra_block(PIPE_FIX, 1, kWvEpilogueSlot);
++                }
++
++                notify<PIPE_MTE1, PIPE_MTE2>(kWvL1Empty, l1_stage_idx);
++                if (k_within_chunk + 1 == kNumWvSFKBlocks)
++                    notify<PIPE_MTE1, PIPE_MTE2>(kWvSFEmpty, wv_sf_stage_idx);
++            }
++            wait<PIPE_MTE1, PIPE_MTE2, kNumL1StagesWv>(kWvL1Empty);
++            wait<PIPE_MTE1, PIPE_MTE2, kNumWvSFStages>(kWvSFEmpty);
++            set_intra_blocks<PIPE_MTE1, kNumL1StagesO, kOL1BSlotBase>(0);
++            set_intra_blocks<PIPE_MTE1, kNumL1StagesO, kOL1BSlotBase>(1);
++            wait_mid_stage.template operator()<PIPE_MTE2>(kMidStoredSlot, 0);
++            asc_sync_inter_arrive(PIPE_MTE2, 1);
++            asc_sync_inter_wait(PIPE_MTE2, 0);
++        } else {
++            asc_sync_inter_wait(PIPE_MTE2, 0);
++            asc_sync_inter_arrive(PIPE_MTE2, 1);
++        }
++
++        // O-projection: 1 single wave across all 28 cores (192 cols on cores 0..19, 160 cols on cores 20..27)
++        notify<PIPE_MTE1, PIPE_MTE2, kNumL1StagesO>(kOL1Empty);
++        const uint32_t sf_half_bytes = ceil_div(actual_m, FRAC_MN) * kMadSFK * kDataBlockBytes;
++        const gm_ptr<float8_e4m3_t, Major::K> gm_mid(actual_m, reinterpret_cast<uintptr_t>(mid));
++        const auto sf_tile = reinterpret_cast<uintptr_t>(mid_sf);
++        auto l0c_o_tile = l0c_o[0].as_mad_aligned(actual_m, actual_o_n);
++
++        for (uint32_t step_idx = 0; step_idx < kNumOKBlocks; ++ step_idx) {
++            if (step_idx == kPhysicalCores)
++                asc_sync_inter_wait(PIPE_MTE2, 1);
++            const uint32_t k_block_idx = step_idx;
++            const uint32_t l1_stage_idx = step_idx % kNumL1StagesO;
++
++            wait<PIPE_MTE1, PIPE_MTE2>(kOL1Empty, l1_stage_idx);
++            copy_gm_to_l1<true>(l1a_o[l1_stage_idx], gm_mid.index(k_block_idx * BLOCK_K, 0),
++                                actual_m, BLOCK_K, kL2CtrlA, 1, actual_m);
++            const gm_ptr<int16_t> sfa_src(0, sf_tile + uint64_t(k_block_idx * 2) * sf_half_bytes);
++            copy_gm_to_l1_mx<true>(l1_sfa_o[l1_stage_idx], sfa_src, actual_m, kBlockSFK, kL2CtrlA);
++            notify<PIPE_MTE2, PIPE_MTE1>(kOL1Full, l1_stage_idx);
++
++            wait_intra_block(PIPE_MTE1, 0, kOL1BSlotBase + l1_stage_idx);
++            wait_intra_block(PIPE_MTE1, 1, kOL1BSlotBase + l1_stage_idx);
++            wait<PIPE_MTE2, PIPE_MTE1>(kOL1Full, l1_stage_idx);
++            if (first_tile and step_idx == 0)
++                wait<PIPE_MTE2, PIPE_MTE1>(kOSFBFull);
++
++            const l1_ptr<float8_e4m3_t, Major::K> l1b_o_cur(actual_o_n, BLOCK_K, l1b_o[l1_stage_idx].addr);
++            for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K; k_mad_idx += MAD_K, ++ l0_stage_idx) {
++                auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, MAD_K);
++                auto l0b_tile = l0b_o[l0_stage_idx].as_mad_aligned(actual_o_n, MAD_K);
++                const l1_ptr<int16_t> sfa_l1_half(BLOCK_M, kMadSFK, l1_sfa_o[l1_stage_idx].addr + l0_stage_idx * sf_half_bytes);
++
++                wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
++                copy_l1_to_l0a(l0a_tile, l1a_o[l1_stage_idx], 0, k_mad_idx);
++                copy_l1_to_l0b(l0b_tile, l1b_o_cur, 0, k_mad_idx);
++                copy_l1_to_l0a_mx(l0a_tile, sfa_l1_half, 0, 0, MAD_K);
++                copy_l1_to_l0b_mx(l0b_tile, l1_sfb_o_cur, 0, uint16_t(k_block_idx * kBlockSFK + k_mad_idx / MX_SF_DIVISOR), MAD_K);
++                notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
++
++                wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
++                mad(l0c_o_tile, l0a_tile, l0b_tile, actual_m, actual_o_n, MAD_K,
++                    (step_idx == kNumOKBlocks - 1 and k_mad_idx + MAD_K >= BLOCK_K) ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
++                    step_idx == 0 and k_mad_idx == 0);
++                notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
++            }
++
++            if (step_idx == kNumOKBlocks - 1) {
++                auto dst = gm_y.index(0, o_n_idx).ptr();
++                auto store_tile = l0c_o_tile;
++                const uint32_t num_first_cols = reinterpret_cast<uintptr_t>(dst) % kL2SectorBytes == kDCacheLineBytes ? FRAC_K : actual_o_n - FRAC_K;
++                copy_l0c_to_gm(dst, store_tile, actual_m, num_first_cols, gm_y.stride_outer, kL2CtrlStore);
++                store_tile.addr += num_first_cols * store_tile.shape_m * sizeof(float);
++                copy_l0c_to_gm(dst + num_first_cols, store_tile, actual_m, actual_o_n - num_first_cols, gm_y.stride_outer, kL2CtrlStore);
++            }
++
++            set_intra_block(PIPE_MTE1, 0, kOL1BSlotBase + l1_stage_idx);
++            set_intra_block(PIPE_MTE1, 1, kOL1BSlotBase + l1_stage_idx);
++            notify<PIPE_MTE1, PIPE_MTE2>(kOL1Empty, l1_stage_idx);
++        }
++
++        wait<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
++        wait<PIPE_MTE1, PIPE_MTE2, kNumL1StagesO>(kOL1Empty);
++        wait_intra_block(PIPE_MTE1, 0, kODrainSlot);
++        wait_intra_block(PIPE_MTE1, 1, kODrainSlot);
++    } else {
++        static_assert(kNumORawStages + kNumWvStagesUB <= kNumPipeEvents and kNumONZStages + kNumWvStagesUB + kNumEpiStages <= kNumPipeEvents);
++        constexpr PipeEvent<PIPE_MTE2, PIPE_V> kORawFull{0}, kWvRawFull{kNumORawStages};
++        constexpr PipeEvent<PIPE_V, PIPE_MTE2> kORawEmpty{0}, kWvRawEmpty{kNumORawStages};
++        constexpr PipeEvent<PIPE_V, PIPE_MTE3> kONZFull{0}, kWvNZFull{kNumONZStages}, kMidFull{kNumONZStages + kNumWvStagesUB};
++        constexpr PipeEvent<PIPE_MTE3, PIPE_V> kONZEmpty{0}, kWvNZEmpty{kNumONZStages}, kMidEmpty{kNumONZStages + kNumWvStagesUB};
++
++        const uint32_t subblock_idx = asc_get_sub_block_id();
++        const auto b_wv0 = gm_b_wv.batch(group0).index(wv_n0 + subblock_idx * kHalfNWv, 0);
++        const auto b_o = gm_b_o.index(o_n_idx + subblock_idx * actual_half_no, 0);
++
++        const auto load_o_raw = [&](uint32_t step_idx) __aicore__ {
++            const uint32_t k_block_idx = step_idx;
++            const uint32_t stage_idx = step_idx % kNumORawStages;
++            copy_gm_to_ub(ub_o_raw[stage_idx].ptr(), b_o.index(0, k_block_idx * BLOCK_K).template ptr<uint8_t>(),
++                          actual_half_no, BLOCK_K, b_o.stride_outer, kL2CtrlB);
++            notify<PIPE_MTE2, PIPE_V>(kORawFull, stage_idx);
++        };
++        const auto stage_o_step = [&](uint32_t step_idx) __aicore__ {
++            const uint32_t raw_stage_idx = step_idx % kNumORawStages;
++            const uint32_t nz_stage_idx = step_idx % kNumONZStages;
++            const uint32_t l1_stage_idx = step_idx % kNumL1StagesO;
++
++            wait<PIPE_MTE2, PIPE_V>(kORawFull, raw_stage_idx);
++            wait<PIPE_MTE3, PIPE_V>(kONZEmpty, nz_stage_idx);
++            if (has_pass1)
++                vf_nd_to_nz<SLOW_BLOCK_N_O / 2, BLOCK_K>(ub_o_raw[raw_stage_idx].ptr(), ub_o_nz[nz_stage_idx].ptr());
++            else
++                vf_nd_to_nz<MAX_BLOCK_N_O / 2, BLOCK_K>(ub_o_raw[raw_stage_idx].ptr(), ub_o_nz[nz_stage_idx].ptr());
++            notify<PIPE_V, PIPE_MTE2>(kORawEmpty, raw_stage_idx);
++            notify<PIPE_V, PIPE_MTE3>(kONZFull, nz_stage_idx);
++            if (step_idx + kNumORawStages < kNumOKBlocks) {
++                wait<PIPE_V, PIPE_MTE2>(kORawEmpty, raw_stage_idx);
++                load_o_raw(step_idx + kNumORawStages);
++            }
++
++            wait<PIPE_V, PIPE_MTE3>(kONZFull, nz_stage_idx);
++            wait_intra_block(PIPE_MTE3, subblock_idx, kOL1BSlotBase + l1_stage_idx);
++            asc_copy_ub2l1(l1b_o[l1_stage_idx].template ptr<uint8_t>() + subblock_idx * actual_half_no * FRAC_K,
++                           ub_o_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K, actual_half_no, 1, actual_half_no);
++            set_intra_block(PIPE_MTE3, subblock_idx, kOL1BSlotBase + l1_stage_idx);
++            notify<PIPE_MTE3, PIPE_V>(kONZEmpty, nz_stage_idx);
++        };
++
++        notify<PIPE_MTE3, PIPE_V, kNumONZStages>(kONZEmpty);
++        notify<PIPE_MTE3, PIPE_V, kNumWvStagesUB>(kWvNZEmpty);
++
++        // Stage Pass 0 block 0 of Wv weight on AIV
++        copy_gm_to_ub(ub_wv_raw[0].ptr(), b_wv0.index(0, 0).template ptr<uint8_t>(), kHalfNWv, BLOCK_K, b_wv0.stride_outer, kL2CtrlB);
++        notify<PIPE_MTE2, PIPE_V>(kWvRawFull, 0);
++        wait<PIPE_MTE2, PIPE_V>(kWvRawFull, 0);
++        wait<PIPE_MTE3, PIPE_V>(kWvNZEmpty, 0);
++        vf_nd_to_nz<kHalfNWv, BLOCK_K>(ub_wv_raw[0].ptr(), ub_wv_nz[0].ptr());
++        notify<PIPE_V, PIPE_MTE2>(kWvRawEmpty, 0);
++        notify<PIPE_V, PIPE_MTE3>(kWvNZFull, 0);
++        wait<PIPE_V, PIPE_MTE3>(kWvNZFull, 0);
++        wait_intra_block(PIPE_MTE3, subblock_idx, kWvL1BSlotBase);
++        asc_copy_ub2l1(l1b_wv[0].template ptr<uint8_t>() + subblock_idx * kHalfNWv * FRAC_K,
++                       ub_wv_nz[0].ptr(), BLOCK_K / FRAC_K, kHalfNWv, 1, kHalfNWv);
++        set_intra_block(PIPE_MTE3, subblock_idx, kWvL1BSlotBase);
++        notify<PIPE_MTE3, PIPE_V>(kWvNZEmpty, 0);
++        wait<PIPE_V, PIPE_MTE2, kNumWvStagesUB>(kWvRawEmpty);
++        wait<PIPE_MTE3, PIPE_V, kNumWvStagesUB>(kWvNZEmpty);
++        set_intra_blocks<PIPE_V, kNumEpiStages, kWvEpilogueSlot>(subblock_idx);
++
++        const uint32_t sf_half_bytes = ceil_div(actual_m, FRAC_MN) * kMadSFK * kDataBlockBytes;
++        auto mid_tile = reinterpret_cast<__gm__ uint8_t*>(mid);
++        auto sf_tile = reinterpret_cast<__gm__ uint8_t*>(mid_sf);
++        const uint32_t row_offset = subblock_idx * split_m;
++        const uint32_t num_rows = actual_m > row_offset ? min(actual_m - row_offset, split_m) : 0;
++        const uint32_t pitch_rows = num_rows | 1;
++        const uint32_t sf_bytes = ceil_div(num_rows, FRAC_MN) * kMadSFK * kDataBlockBytes;
++        const uint32_t sf_row_offset_bytes = (row_offset / FRAC_MN) * kMadSFK * kDataBlockBytes;
++
++        if (not has_pass1) {
++            wait_intra_block(PIPE_MTE2, subblock_idx, kOPrefetchStartSlot);
++            for (uint32_t step_idx = 0; step_idx < kNumORawStages; ++ step_idx)
++                load_o_raw(step_idx);
++        }
++
++        // Pass 0 epilogue (2 half-tiles)
++        for (uint32_t pass_idx = 0; pass_idx < kNumEpiStages; ++ pass_idx) {
++            wait_intra_block(PIPE_V, subblock_idx, kWvEpilogueSlot + pass_idx);
++            if (num_rows) {
++                vf_quantize_mid<true>(ub_epi_bf16[pass_idx].ptr(), ub_epi_nz[pass_idx].ptr(), ub_epi_sf[pass_idx].ptr(), num_rows);
++                notify<PIPE_V, PIPE_MTE3>(kMidFull, pass_idx);
++                wait<PIPE_V, PIPE_MTE3>(kMidFull, pass_idx);
++
++                const uint64_t mid_col_idx = core_idx * BLOCK_K + pass_idx * MAD_N_WV;
++                asc_copy_ub2gm_align(mid_tile + mid_col_idx * actual_m + row_offset * kDataBlockBytes,
++                                     ub_epi_nz[pass_idx].ptr(), MAD_N_WV / FRAC_K, num_rows * kDataBlockBytes, kL2CtrlStore,
++                                     uint64_t(actual_m) * kDataBlockBytes, pitch_rows * kDataBlockBytes);
++                asc_copy_ub2gm_align(sf_tile + (core_idx * 2 + pass_idx) * sf_half_bytes + sf_row_offset_bytes,
++                                     ub_epi_sf[pass_idx].template ptr<uint8_t>(), 1, sf_bytes, kL2CtrlStore, 0, 0);
++            }
++            set_intra_block(PIPE_MTE3, subblock_idx, kMidStoredSlot + pass_idx);
++            if (has_pass1 and pass_idx == 0) {
++                notify<PIPE_MTE3, PIPE_V>(kMidEmpty, 0);
++                wait<PIPE_MTE3, PIPE_V>(kMidEmpty, 0);
++                set_intra_block(PIPE_V, subblock_idx, kWvEpilogueSlot);
++            }
++        }
++
++        // Pass 1 epilogue (1 half-tile on cores 20..27) + O prefetch
++        if (has_pass1) {
++            wait_intra_block(PIPE_MTE2, subblock_idx, kOPrefetchStartSlot);
++            for (uint32_t step_idx = 0; step_idx < kNumORawStages; ++ step_idx)
++                load_o_raw(step_idx);
++
++            wait_intra_block(PIPE_V, subblock_idx, kWvEpilogueSlot);
++            if (num_rows) {
++                vf_quantize_mid<true>(ub_epi_bf16[0].ptr(), ub_epi_nz[0].ptr(), ub_epi_sf[0].ptr(), num_rows);
++                notify<PIPE_V, PIPE_MTE3>(kMidFull, 0);
++                wait<PIPE_V, PIPE_MTE3>(kMidFull, 0);
++
++                const uint64_t mid_col_idx = uint64_t(kPhysicalCores) * BLOCK_K + uint64_t(core_idx - kFastCores) * MAD_N_WV;
++                const uint64_t sf_block_idx = uint64_t(kPhysicalCores) * 2 + uint64_t(core_idx - kFastCores);
++                asc_copy_ub2gm_align(mid_tile + mid_col_idx * actual_m + row_offset * kDataBlockBytes,
++                                     ub_epi_nz[0].ptr(), MAD_N_WV / FRAC_K, num_rows * kDataBlockBytes, kL2CtrlStore,
++                                     uint64_t(actual_m) * kDataBlockBytes, pitch_rows * kDataBlockBytes);
++                asc_copy_ub2gm_align(sf_tile + sf_block_idx * sf_half_bytes + sf_row_offset_bytes,
++                                     ub_epi_sf[0].template ptr<uint8_t>(), 1, sf_bytes, kL2CtrlStore, 0, 0);
++            }
++            set_intra_block(PIPE_MTE3, subblock_idx, kMidStoredSlot);
++        }
++
++        // Stream all 32 O weight steps
++        for (uint32_t step_idx = 0; step_idx < kNumOKBlocks; ++ step_idx)
++            stage_o_step(step_idx);
++
++        wait<PIPE_V, PIPE_MTE2, kNumORawStages>(kORawEmpty);
++        wait<PIPE_MTE3, PIPE_V, kNumONZStages>(kONZEmpty);
++        wait_intra_blocks<PIPE_MTE3, kNumL1StagesO, kOL1BSlotBase>(subblock_idx);
++        set_intra_block(PIPE_MTE3, subblock_idx, kODrainSlot);
++    }
++}
++
++// Split M into balanced groups of FRAC_MN rows. Only the last group
++// may be partial. Every tile owns a disjoint region of both workspaces.
++template <uint32_t BLOCK_M, bool kSingleTile>
++__global__ __mix__(1, 2) void v41f_wv_o_proj_28core_kernel(WvOProjArgs) {
++    asc_init();
++    const auto& args = get_replicated_args<WvOProjArgs>();
++    if constexpr (kSingleTile) {
++        v41f_wv_o_proj_28core_body<BLOCK_M, kSingleTile>(args, true);
++    } else {
++        const uint32_t tiles = ceil_div(args.shape_m, BLOCK_M);
++        const uint32_t groups = ceil_div(args.shape_m, FRAC_MN);
++        const uint32_t base = groups / tiles, extra = groups % tiles;
++        for (uint32_t i = 0, row = 0; i < tiles; ++i) {
++            const uint32_t rows = min(args.shape_m - row, (base + (i < extra)) * FRAC_MN);
++            auto tile = args;
++            tile.x += uint64_t(row) * kNumGroups * kWvInputDim;
++            tile.x_sf += row;
++            tile.mid += uint64_t(row) * kMidDim;
++            tile.mid_sf += uint64_t(row) * (kMidDim / MX_SF_DIVISOR);
++            tile.y += uint64_t(row) * kHidden;
++            tile.shape_m = rows;
++            v41f_wv_o_proj_28core_body<BLOCK_M, kSingleTile>(tile, i == 0);
++            // Drain the local pipelines before reusing L1, L0 and UB.
++            asc_sync_pipe(PIPE_ALL);
++            row += rows;
++        }
++    }
++}
++
++} // namespace deep_gemm::experimental
++#endif
+diff --git a/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp b/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
+index 46ff41d..a87ed00 100644
+--- a/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
++++ b/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
+@@ -17,16 +17,22 @@ constexpr uint32_t BLOCK_K = 512;
+ constexpr uint32_t MAD_K = 64;
+ constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
+ constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
+-constexpr uint32_t kNumKSplits = 8;
++// One mixed block owns an AIC and two AIVs. Each K split must contain a
++// whole number of mixed blocks and cover an integral number of BLOCK_K tiles.
++struct CoreGeometry {
++    uint32_t num_ai_cores;
+ 
+-// Split-K partitions
+-static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
+-constexpr uint32_t kNumAIVCores = kNumAICores * kNumSubAIVs;
+-constexpr uint32_t kNumAICoresPerSplit = kNumAICores / kNumKSplits;
+-
+-// Fixed Prenorm L0C residency budget per AIC, independent of the M block size
+-constexpr uint32_t kNumPrenormL0CBytes = 32 * 1024;
+-constexpr uint32_t kNumTokensPerChunk = kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * kNumAICoresPerSplit;
++    constexpr __aicore__ bool supported() const {
++        return num_ai_cores == 28 or num_ai_cores == 32 or num_ai_cores == 36;
++    }
++    constexpr __aicore__ uint32_t num_k_splits() const { return num_ai_cores == 32 ? 8 : 4; }
++    constexpr __aicore__ uint32_t cores_per_split() const { return num_ai_cores / num_k_splits(); }
++    constexpr __aicore__ uint32_t num_aivs() const { return num_ai_cores * kNumSubAIVs; }
++    constexpr __aicore__ uint32_t tokens_per_chunk() const {
++        // 32 KiB of resident Prenorm L0C per AIC.
++        return (32 * 1024 / (BLOCK_N * sizeof(float))) * cores_per_split();
++    }
++};
+ 
+ // Host/device argument packs for the Mix and Norm/Quant consumers
+ struct MixArgs {
+@@ -111,7 +117,7 @@ constexpr __aicore__ uint32_t get_sqr_sum_m_stride_bytes() {
+ 
+ // Prenorm [ceil(M/64), splits, 64, N], then HC [ceil(M/64), splits, 64]
+ // RMS reserves the same capacity as HC, packed into smaller M groups by the kernel
+-template <uint32_t SHAPE_N, uint32_t kNumKSplits>
++template <uint32_t SHAPE_N>
+ struct MegaHCWorkspaceLayout {
+     const uint64_t num_rows;
+     const WorkspaceBuffer prenorm{0, num_rows * SHAPE_N};
+@@ -119,8 +125,8 @@ struct MegaHCWorkspaceLayout {
+     const WorkspaceBuffer rms_sqr_sum{hc_sqr_sum.offset + hc_sqr_sum.num_elements, num_rows};
+     const uint64_t num_bytes = (rms_sqr_sum.offset + rms_sqr_sum.num_elements) * sizeof(float);
+ 
+-    constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m)
+-        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * kNumKSplits * kWorkspaceBlockM) {}
++    constexpr __aicore__ MegaHCWorkspaceLayout(uint32_t shape_m, uint32_t num_k_splits)
++        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * num_k_splits * kWorkspaceBlockM) {}
+ };
+ 
+ } // namespace deep_gemm::layout::mega_mhc
+diff --git a/deep_gemm/include/deep_gemm/mega_mhc.hpp b/deep_gemm/include/deep_gemm/mega_mhc.hpp
+index d725fc3..7a51e24 100644
+--- a/deep_gemm/include/deep_gemm/mega_mhc.hpp
++++ b/deep_gemm/include/deep_gemm/mega_mhc.hpp
+@@ -9,12 +9,18 @@ namespace deep_gemm::mega_mhc {
+ using namespace layout::mega_mhc;
+ 
+ template <
+-    uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
++    uint32_t kCores, uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
+     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
+     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
+     uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+ >
+ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
++    constexpr CoreGeometry geometry{kCores};
++    static_assert(geometry.supported() and kCores % geometry.num_k_splits() == 0);
++    constexpr uint32_t kNumKSplits = geometry.num_k_splits();
++    constexpr uint32_t kNumAICoresPerSplit = geometry.cores_per_split();
++    constexpr uint32_t kNumAIVCores = geometry.num_aivs();
++    constexpr uint32_t kNumTokensPerChunk = geometry.tokens_per_chunk();
+     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
+     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
+     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
+@@ -98,7 +104,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+     constexpr uint32_t kFFTSChunkFlagOffset = 0;
+ 
+     // Workspace for Prenorm partials and HC/RMS square sums
+-    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
++    const MegaHCWorkspaceLayout<kNumHCOutputs> workspace_layout(shape_m, kNumKSplits);
+     const gm_ptr<float> gm_prenorm(kNumHCOutputs, reinterpret_cast<uintptr_t>(workspace_layout.prenorm.get_ptr(workspace)));
+     const gm_ptr<float> gm_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.hc_sqr_sum.get_ptr(workspace)));
+     const gm_ptr<float> gm_rms_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.rms_sqr_sum.get_ptr(workspace)));
+@@ -474,7 +480,6 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+ 
+         constexpr uint32_t kNumMainStepsBeforeNorm = 4;
+         constexpr uint32_t kSqrSumMStride = kNumAICoresPerSplit * BLOCK_M;
+-        constexpr uint32_t kSqrSumGMStride = get_sqr_sum_m_stride_bytes<kNumKSplits, kSqrSumMStride>();
+ 
+         // RMS groups contain whole producer stores and whole epilogue tasks
+         constexpr uint32_t kRMSSqrSumBlockM = kEpilogueBlockM > SUB_BLOCK_M ? kEpilogueBlockM : SUB_BLOCK_M;
+@@ -755,15 +760,28 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+             if (num_sqr_sum_m_blocks > 0) {
+                 asc_unlock(PIPE_V, kUBSqrSumBufOffset);
+                 asc_lock(PIPE_MTE3, kUBSqrSumBufOffset);
+-                const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(sub_m_idx, k_split_idx);
+-                asc_copy_ub2gm_align(gm_sqr_sum.index(workspace_m_idx, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
+-                                     SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+-                                     kSqrSumGMStride, ub_hc_sqr_sum.size_per_stage());
++                // Odd-sized AIC groups (7 or 9) can cross a 64-row HC workspace
++                // tile between two local M blocks. Only use a strided DMA when
++                // every iteration starts at the same row within its tile.
++                if constexpr (kSqrSumMStride % kWorkspaceBlockM == 0) {
++                    const auto dst = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(sub_m_idx, k_split_idx);
++                    asc_copy_ub2gm_align(gm_sqr_sum.index(dst, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
++                                         SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
++                                         kSqrSumMStride * kNumKSplits * sizeof(float), ub_hc_sqr_sum.size_per_stage());
++                } else {
++                    for (uint32_t j = 0; j < num_sqr_sum_m_blocks; ++ j) {
++                        const auto row = sub_m_idx + j * kSqrSumMStride;
++                        const auto dst = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(row, k_split_idx);
++                        asc_copy_ub2gm_align(gm_sqr_sum.index(dst, 0).ptr(), ub_hc_sqr_sum[j].ptr(), 1,
++                                             SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
++                                             SUB_BLOCK_M * sizeof(float), ub_hc_sqr_sum.size_per_stage());
++                    }
++                }
+                 const uint64_t rms_workspace_m_idx =
+                     sub_m_idx / kRMSSqrSumBlockM * kRMSSqrSumBlockM * kNumKSplits + k_split_idx * kRMSSqrSumBlockM + sub_m_idx % kRMSSqrSumBlockM;
+                 asc_copy_ub2gm_align(gm_rms_sqr_sum.index(rms_workspace_m_idx, 0).ptr(), ub_rms_sqr_sum.ptr(), num_sqr_sum_m_blocks,
+                                      SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+-                                     kSqrSumGMStride, ub_rms_sqr_sum.size_per_stage());
++                                     kSqrSumMStride * kNumKSplits * sizeof(float), ub_rms_sqr_sum.size_per_stage());
+             }
+ 
+             // Norm needs only AIV Y/statistics; final Prenorm FIX can overlap its drain
+diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
+index 31639bc..0ba1c06 100644
+--- a/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -103,9 +103,10 @@ constexpr uint32_t kCleanupReadyID = 4;
+ // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
+ constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
+ 
+-template <const auto& kWorkspace>
++template <const auto& kWorkspace, uint32_t kNumCores = kNumAICores>
+ struct CombineReduceState {
+     static constexpr uint32_t kNumBitsPerWord = sizeof(uint32_t) * 8;
++    static constexpr uint32_t kNumReduceAIVs = 2 * kNumCores;
+ 
+     // Resume at a channel boundary
+     uint32_t token_idx, channel_idx = 0, stage_idx = 0;
+@@ -116,7 +117,7 @@ struct CombineReduceState {
+     uint64_t combine_ready_prefix[kWorkspace.config.num_ranks]{};
+ 
+     // One bit per owned token, strided by the AIV count
+-    uint32_t reduced_token_mask[ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumAIVs * kNumBitsPerWord)]{};
++    uint32_t reduced_token_mask[ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumReduceAIVs * kNumBitsPerWord)]{};
+ };
+ 
+ // Use the remaining UB for reduce stages, rounded down to whole vectors
+@@ -144,13 +145,14 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
+ 
+ // True once all output chunks are issued; when kPreloadStages > 0, preloads ready routes across UB stages
+ template <const auto& kWorkspace, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
+-          typename rmsnorm_type = bfloat16_t, typename slot_t = void>
++          uint32_t kNumCores = kNumAICores, typename rmsnorm_type = bfloat16_t, typename slot_t = void>
+ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
+-                                              uint32_t num_tokens, CombineReduceState<kWorkspace>& state,
++                                              uint32_t num_tokens, CombineReduceState<kWorkspace, kNumCores>& state,
+                                               const ub_ptr<bfloat16_t>& ub_reduce_inputs, float rms_eps,
+                                               __gm__ rmsnorm_type* rms_weight = nullptr, uint32_t num_steps = ~0u,
+                                               slot_t* slots = nullptr) {
+     constexpr auto& kConfig = kWorkspace.config;
++    constexpr uint32_t kNumReduceAIVs = 2 * kNumCores;
+     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
+     constexpr uint32_t kNumInputs = kConfig.num_topk + kHasSharedExperts;
+ 
+@@ -221,7 +223,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+     // Check shared Linear2 completion before reducing tokens
+     if (kHasSharedExperts and state.num_remaining_tokens > 0 and not state.shared_output_ready)
+         state.shared_output_ready = comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, 0,
+-            min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores));
++            min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumCores));
+ 
+     if constexpr (kPreloadStages > 0) {
+         static_assert(kNumInputs < 32, "Preload bitmask requires fewer than 32 inputs");
+@@ -237,7 +239,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+                         if ((slot.meta[i] = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk + i))) != ~uint32_t{0})
+                             valid |= 1u << i;
+                     slot.tok = state.token_idx, slot.valid = valid, slot.pending = valid;
+-                    state.token_idx += kNumAIVs;
++                    state.token_idx += kNumReduceAIVs;
+                 }
+                 for (uint32_t i = kNumInputs; slot.pending and i -- > 0;) {
+                     if ((slot.pending & (1u << i)) and (i == kConfig.num_topk ? state.shared_output_ready : is_route_ready(slot.meta[i]))) {
+@@ -261,16 +263,16 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+ 
+     while (state.num_remaining_tokens > 0) {
+         const uint32_t token_idx = state.token_idx;
+-        const uint32_t next_token_idx = token_idx + kNumAIVs < num_tokens ? token_idx + kNumAIVs : token_idx % kNumAIVs;
+-        const uint32_t word_idx = token_idx / (kNumAIVs * state.kNumBitsPerWord);
+-        const uint32_t token_bit = 1u << (token_idx / kNumAIVs % state.kNumBitsPerWord);
++        const uint32_t next_token_idx = token_idx + kNumReduceAIVs < num_tokens ? token_idx + kNumReduceAIVs : token_idx % kNumReduceAIVs;
++        const uint32_t word_idx = token_idx / (kNumReduceAIVs * state.kNumBitsPerWord);
++        const uint32_t token_bit = 1u << (token_idx / kNumReduceAIVs % state.kNumBitsPerWord);
+ 
+         // Skip completed bits; a full uint32_t word has its first zero at bit 32
+         const uint32_t completed_mask = state.reduced_token_mask[word_idx];
+         if (completed_mask & token_bit) {
+             const uint32_t next_bit_idx = asc_ffz(static_cast<uint64_t>(completed_mask | (token_bit - 1u)));
+-            const uint32_t next_pending_token_idx = (word_idx * state.kNumBitsPerWord + next_bit_idx) * kNumAIVs + token_idx % kNumAIVs;
+-            state.token_idx = next_pending_token_idx < num_tokens ? next_pending_token_idx : token_idx % kNumAIVs;
++            const uint32_t next_pending_token_idx = (word_idx * state.kNumBitsPerWord + next_bit_idx) * kNumReduceAIVs + token_idx % kNumReduceAIVs;
++            state.token_idx = next_pending_token_idx < num_tokens ? next_pending_token_idx : token_idx % kNumReduceAIVs;
+             continue;
+         }
+ 
+@@ -329,13 +331,15 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+     return true;
+ }
+ 
+-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type,
++template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, uint32_t kNumCores = kNumAICores,
++          typename rmsnorm_type = bfloat16_t,
+           typename epilogue_fn_t = decltype([]() __aicore__ { return true; })>
+ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
+                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
+-                                               CombineReduceState<kWorkspace>& reduce, __gm__ rmsnorm_type* rms_weight,
++                                               CombineReduceState<kWorkspace, kNumCores>& reduce, __gm__ rmsnorm_type* rms_weight,
+                                                float rms_eps, const epilogue_fn_t& poll_epilogue = {}) {
+     constexpr auto& kConfig = kWorkspace.config;
++    constexpr uint32_t kNumReduceAIVs = 2 * kNumCores;
+     if constexpr (not kLowLatency or kRMSNorm) {
+         notify<PIPE_MTE3, PIPE_S>(kCommDone);
+         wait<PIPE_MTE3, PIPE_S>(kCommDone);
+@@ -361,7 +365,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
+     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
+     comm::wait_until([&]() __aicore__ {
+         const uint32_t prev_rem = reduce.num_remaining_tokens;
+-        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages>(
++        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages, kNumCores>(
+             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, ~0u, slots);
+         if (poll_epilogue() and reduce_done)
+             return true;
+@@ -383,7 +387,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
+     });
+ 
+     // Empty ranks also wait for peer writes before the next invocation reuses scratch
+-    for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
++    for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumReduceAIVs) {
+         const auto ready_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
+         comm::wait_until([&]() __aicore__ {
+             if (asc_load_dev(ready_prefix_ptr) == ~uint64_t{0})
+@@ -397,9 +401,9 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
+ }
+ 
+ // AIV0: FP4 weights -> FP8 NZ -> L1B
+-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
++template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, uint32_t kNumCores = kNumAICores, typename rmsnorm_type = bfloat16_t>
+ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
+-                                            uint32_t num_tokens, CombineReduceState<kWorkspace>& reduce, uint32_t num_routed_m_blocks,
++                                            uint32_t num_tokens, CombineReduceState<kWorkspace, kNumCores>& reduce, uint32_t num_routed_m_blocks,
+                                             const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+     constexpr auto& kConfig = kWorkspace.config;
+ 
+@@ -422,13 +426,13 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
+     notify<PIPE_MTE3, PIPE_V, kNumNZStages>(kNZEmpty);
+ 
+     sched::LinearTaskState schedule{{0, 0, ~0u, ~0u}};
+-    sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
++    sched::ExpertCursor<kWorkspace, kLowLatency, kNumCores> expert_cursors[2]{};
+     uint32_t fp4_stage_idx = 0, nz_stage_idx = 0;
+     uint32_t l1b_stage_idx = 0;
+ 
+     while (true) {
+         sched::BlockPhase block_phase;
+-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
++        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kNumCores>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
+         if (block_phase == sched::BlockPhase::kDone)
+             break;
+ 
+@@ -476,13 +480,13 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
+             nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
+             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
+             if constexpr (not kLowLatency)
+-                advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 1);
++                advance_combine_reduce<kWorkspace, kRMSNorm, false, 0, kNumCores>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 1);
+         }
+     }
+ }
+ 
+ // AIC: shared and routed GEMMs
+-template <const auto& kWorkspace, bool kLowLatency, bool kRoutedFP8>
++template <const auto& kWorkspace, bool kLowLatency, bool kRoutedFP8, uint32_t kNumCores = kNumAICores>
+ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
+                                          const layout::Weights& weights, uint32_t core_idx) {
+     constexpr auto& kConfig = kWorkspace.config;
+@@ -510,7 +514,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+     notify<PIPE_MTE1, PIPE_MTE2, kNumSFStages>(kSFEmpty);
+ 
+     sched::LinearTaskState schedule;
+-    sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
++    sched::ExpertCursor<kWorkspace, kLowLatency, kNumCores> expert_cursors[2]{};
+     uint32_t l1_stage_idx = 0;
+     uint32_t sf_stage_idx = 0;
+     uint32_t num_issued_gemms = 0;
+@@ -523,7 +527,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+ 
+     while (true) {
+         sched::BlockPhase block_phase;
+-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
++        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kNumCores>(
+             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready);
+         if (block_phase == sched::BlockPhase::kDone)
+             break;
+@@ -610,7 +614,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                     comm::wait_for_block<kWorkspace>(buffer, rank_idx,
+                                                      is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
+                                                      (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
+-                                                     is_linear1 ? kNumAICores : num_linear1_n_blocks);
++                                                     is_linear1 ? kNumCores : num_linear1_n_blocks);
+ 
+                 // Load activations and scales
+                 if (not is_shared and not kRoutedFP8)
+@@ -674,7 +678,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                         if (n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
+                             const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
+                             comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kCombineSent,
+-                                                             num_shared_m_blocks + block_end - 1, kNumAICores);
++                                                             num_shared_m_blocks + block_end - 1, kNumCores);
+                         }
+                         // One epilogue credit covers BLOCK_N columns
+                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
+@@ -726,11 +730,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+     asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
+     asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
+     for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
+-        for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)
++        for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumCores)
+             asc_store_dev(kWorkspace.progress.blocks.get_ptr(buffer, stage_idx * kWorkspace.num_max_progress_blocks * layout::kNumProgressShards + counter_idx), uint32_t{0});
+     asc_store_dev(kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx), uint32_t{0});
+     asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{0});
+-    for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAICores)
++    for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumCores)
+         asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
+     if (core_idx == 0) {
+         asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
+@@ -745,14 +749,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+ }
+ 
+ // AIV1: epilogue, dispatch, and combine
+-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
++template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, uint32_t kNumCores = kNumAICores, typename rmsnorm_type = bfloat16_t>
+ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
+                                           uint32_t num_tokens, uint32_t rank_idx,
+-                                          CombineReduceState<kWorkspace>& reduce,
++                                          CombineReduceState<kWorkspace, kNumCores>& reduce,
+                                           float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
++    static_assert(kNumCores > 0 and kNumCores % kNumLocalityDomains == 0);
++    constexpr uint32_t kNumCoresPerDomain = kNumCores / kNumLocalityDomains;
+     constexpr auto& kConfig = kWorkspace.config;
+     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
+-    constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
++    constexpr uint32_t num_first_wave_blocks = ceil_div(kNumCores, kConfig.get_num_linear1_n_blocks());
+ 
+     constexpr uint32_t kNumOutputSFPairs = 2;
+     constexpr uint32_t kNumUBAlignmentBytes = 32;
+@@ -838,7 +844,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+         uint32_t stage_idx = 0;
+         uint32_t m_idx_in_block;
+         uint32_t valid_m;
+-        sched::ExpertCursor<kWorkspace, kLowLatency> expert;
++        sched::ExpertCursor<kWorkspace, kLowLatency, kNumCores> expert;
+ 
+         // Permute the concatenated source rows without changing their counts
+         uint32_t src_m_stride = 1;
+@@ -868,16 +874,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
+                     __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
+                 pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, pull.expert.local_expert_idx));
+-                pull.src_m_step = kNumAICores * pull.src_m_stride % pull.expert.num_expert_tokens;
++                pull.src_m_step = kNumCores * pull.src_m_stride % pull.expert.num_expert_tokens;
+             }
+             pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.expert.num_expert_tokens;
+             if (pull.src_rank_idx != 0 and pull.src_m_idx < pull.src_m_end[pull.src_rank_idx - 1])
+                 pull.src_rank_idx = 0;
+         }
+ 
+-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
++        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumCores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
+             const uint32_t m_idx_in_block = pull.m_idx_in_block;
+-            pull.m_idx_in_block += kNumAICores;
++            pull.m_idx_in_block += kNumCores;
+             const uint32_t stage_idx = pull.stage_idx;
+             pull.stage_idx = (pull.stage_idx + 1) % kNumPullStages;
+             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
+@@ -951,7 +957,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+ 
+     struct EpilogueState {
+         sched::LinearTaskState schedule;
+-        sched::ExpertCursor<kWorkspace, kLowLatency> expert;
++        sched::ExpertCursor<kWorkspace, kLowLatency, kNumCores> expert;
+         uint32_t task_idx;
+         uint32_t valid_m;
+         sched::BlockPhase phase = sched::BlockPhase::kNone;
+@@ -963,7 +969,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+     // Process Linear1 rows or wait for Linear2 stores
+     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
+         if (epi.phase == sched::BlockPhase::kNone)
+-            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
++            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kNumCores>(
+                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready);
+ 
+         // A longer shared phase finishes before consuming routed metadata.
+@@ -1068,14 +1074,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+         } else {
+             const uint32_t local_n = num_n_blocks / kNumLocalityDomains;
+             const uint32_t local_task_idx = pool_block_idx * local_n + (epi.task_idx % num_n_blocks) % local_n;
+-            if (local_task_idx + kNumAICoresPerDomain >= num_shared_m_blocks * local_n)
++            if (local_task_idx + kNumCoresPerDomain >= num_shared_m_blocks * local_n)
+                 publish_block_progress(layout::kLinear2Ready, 0);
+         }
+         epi.phase = sched::BlockPhase::kNone;
+     };
+ 
+     struct CombinePushState {
+-        sched::ExpertCursor<kWorkspace, kLowLatency> expert;
++        sched::ExpertCursor<kWorkspace, kLowLatency, kNumCores> expert;
+         uint32_t stage_idx = 0;
+         uint32_t pool_block_idx = 0;
+         uint32_t m_idx_in_block;
+@@ -1099,7 +1105,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+ 
+         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+             const uint32_t m_idx_in_block = push.m_idx_in_block;
+-            push.m_idx_in_block += kNumAICores;
++            push.m_idx_in_block += kNumCores;
+             const uint32_t stage_idx = push.stage_idx;
+             if (++ push.stage_idx == num_push_stages)
+                 push.stage_idx = 0;
+@@ -1145,12 +1151,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+         if (push.pool_block_idx < pool_block_end)
+             return;
+         if (pool_block_end != 0 and not comm::is_block_ready<kWorkspace>(
+-                buffer, layout::kCombineSent, num_shared_m_blocks + pool_block_end - 1, kNumAICores))
++                buffer, layout::kCombineSent, num_shared_m_blocks + pool_block_end - 1, kNumCores))
+             return;
+ 
+         published_prefix = pool_block_end == num_routed_m_blocks ? ~uint64_t{0} : pool_block_end;
+         asc_sync_data_barrier(DSB_DDR);
+-        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
++        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumCores)
+             asc_store_dev(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx), (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()), published_prefix);
+     };
+ 
+@@ -1176,7 +1182,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             advance_combine_push();
+         // Return epilogue credits and submit sends before spending the remaining turn on reduction
+         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
+-            advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 2);
++            advance_combine_reduce<kWorkspace, kRMSNorm, false, 0, kNumCores>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 2);
+         if constexpr (kLowLatency) {
+             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
+                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
+@@ -1192,12 +1198,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
+         asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
+         asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
+-        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
++        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumCores)
+             copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
+                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
+                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+     }
+-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
++    combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kNumCores>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
+         if (epi.phase != sched::BlockPhase::kDone)
+             advance_epilogue(true);
+         return epi.phase == sched::BlockPhase::kDone;
+@@ -1208,11 +1214,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
+           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
+           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
+-          bool kRoutedFP8 = false>
++          bool kRoutedFP8 = false, uint32_t kNumCores = kNumAICores>
+ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
+                                             layout::SymBuffer sym_buffer,
+                                             __gm__ rmsnorm_type* rms_weight, float rms_eps) {
++    static_assert(kNumCores > 0 and kNumCores <= kNumAICores and kNumCores % kNumLocalityDomains == 0);
+     static constexpr layout::Workspace kWorkspace{
+         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden}, kNumMaxProgressBlocks};
+     constexpr auto& kConfig = kWorkspace.config;
+@@ -1239,7 +1246,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+ 
+     // AIC clears controls while AIV finishes vector computation and output stores.
+     if ASCEND_IS_AIC {
+-        aic_gemm_pipeline<kWorkspace, kLowLatency, kRoutedFP8>(buffer, num_tokens, rank_idx, weights, core_idx);
++        aic_gemm_pipeline<kWorkspace, kLowLatency, kRoutedFP8, kNumCores>(buffer, num_tokens, rank_idx, weights, core_idx);
+         return;
+     }
+ 
+@@ -1253,14 +1260,14 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
+         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
++        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kNumCores>>(
+             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
+             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
+     }
+ 
+     // Both AIVs own round-robin tokens and reduce as their producers finish
+-    const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
+-    CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
++    const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, 2 * kNumCores) : 0;
++    CombineReduceState<kWorkspace, kNumCores> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
+     if constexpr (kRMSNorm) {
+         notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
+         notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
+@@ -1279,18 +1286,18 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+         notify_intra_block<PIPE_S, 0>(kMetadataFull);
+ 
+         if constexpr (not kRoutedFP8)
+-            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
++            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kNumCores>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+         if constexpr (kLowLatency) {
+             if constexpr (not kRMSNorm)
+                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
+             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
+         }
+-        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
++        combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kNumCores>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
+         if constexpr (kLowLatency)
+             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
+     } else {
+         // AIV1: epilogue, communication, and early reduction
+-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
++        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kNumCores>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
+     }
+     // Handoff read retirement without waiting for the final output stores.
+     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
+diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp b/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp
+index 234dc03..6326f9c 100644
+--- a/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp
+@@ -13,7 +13,7 @@ struct LinearTaskState {
+ };
+ 
+ // Map logical M-blocks to nonempty local experts
+-template <const auto& kWorkspace, bool kLowLatency>
++template <const auto& kWorkspace, bool kLowLatency, uint32_t kNumCores = kNumAICores>
+ struct ExpertCursor {
+     uint32_t pool_block_end = 0;  // Exclusive M-block end
+     uint32_t local_expert_idx = ~uint32_t{0};  // First increment wraps to expert 0
+@@ -28,7 +28,7 @@ struct ExpertCursor {
+         while (pool_block_idx >= pool_block_end) {
+             const uint32_t next_expert = local_expert_idx + 1u;
+             // Zero means pending when checking metadata; real M-blocks always have valid rows.
+-            if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
++            if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumCores)) == 0))
+                 return 0;
+             if (check_metadata)
+                 asc_sync_data_barrier(DSB_DDR);
+@@ -53,10 +53,12 @@ struct ExpertCursor {
+ 
+ // Replay the same routed task order on AIC and AIVs
+ // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
+-template <const auto& kWorkspace, bool kLowLatency>
++template <const auto& kWorkspace, bool kLowLatency, uint32_t kNumCores = kNumAICores>
+ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
+                                             LinearTaskState& state, uint32_t core_idx,
+                                             BlockPhase& block_phase, bool metadata_ready = true) {
++    static_assert(kNumCores > 0 and kNumCores % kNumLocalityDomains == 0);
++    constexpr uint32_t kNumCoresPerDomain = kNumCores / kNumLocalityDomains;
+     constexpr auto& kConfig = kWorkspace.config;
+     constexpr uint32_t num_local_n_blocks[]{
+         kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
+@@ -71,8 +73,8 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
+         num_shared_m_blocks * num_local_n_blocks[3]};
+     const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
+     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
+-    const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
+-    const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
++    const uint32_t domain_idx = core_idx / kNumCoresPerDomain;
++    const uint32_t local_core_idx = core_idx % kNumCoresPerDomain;
+ 
+     while (true) {
+         BlockPhase phase;
+@@ -88,9 +90,9 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
+             // Prepare the next Linear2 wave with Linear1 lookahead
+             bool is_linear1 = l2_base >= num_l2_tasks;
+             if (not is_linear1 and l1_base < num_l1_tasks) {
+-                const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
++                const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumCoresPerDomain, num_l2_tasks),
+                     num_local_n_blocks[1]) * num_local_n_blocks[0];
+-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
++                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumCoresPerDomain);
+             }
+             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
+         }
+@@ -99,8 +101,8 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
+         const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
+         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
+         const uint32_t local_task_idx = state.task_base[phase_idx] +
+-            (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
+-        state.task_base[phase_idx] += kNumAICoresPerDomain;
++            (local_core_idx + kNumCoresPerDomain - phase_offsets[phase_idx] % kNumCoresPerDomain) % kNumCoresPerDomain;
++        state.task_base[phase_idx] += kNumCoresPerDomain;
+         if (local_task_idx < num_tasks[phase_idx]) {
+             block_phase = phase;
+             const uint32_t local_n = num_local_n_blocks[phase_idx];
+diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
+index 594c6e9..013abed 100644
+--- a/deep_gemm/mega/inference.py
++++ b/deep_gemm/mega/inference.py
+@@ -172,7 +172,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+                      fast_math: bool = True,
+                      rms_weight: torch.Tensor | None = None,
+                      *, rms_eps: float | None = None,
+-                     low_latency: bool | None = None) -> None:
++                     low_latency: bool | None = None,
++                     num_ai_cores: int | None = None) -> None:
+     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
+ 
+     If `low_latency` is specified, all ranks in the group must pass the same value;
+@@ -194,5 +195,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+         recipe,
+         activation, activation_clamp,
+         fast_math,
+-        rms_weight, rms_eps, low_latency
++        rms_weight, rms_eps, low_latency, num_ai_cores
+     )
+diff --git a/third-party/deep-jit/include/deep_jit/cache/disk.hpp b/third-party/deep-jit/include/deep_jit/cache/disk.hpp
+index cd3f068..b085247 100644
+--- a/third-party/deep-jit/include/deep_jit/cache/disk.hpp
++++ b/third-party/deep-jit/include/deep_jit/cache/disk.hpp
+@@ -132,7 +132,8 @@ public:
+         for (const auto& dir: paths) {
+             const auto path = dir / "cache" / entry_name;
+             if (std::filesystem::exists(path / kCommitFileName)) {
+-                try_update_mtime(path / kCommitFileName);
++                if (dir == paths.front())
++                    try_update_mtime(path / kCommitFileName);
+                 return DiskCacheEntry{true, path};
+             }
+         }

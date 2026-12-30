@@ -27,6 +27,7 @@ SOURCE_PATCHES = (
     "deepep_compiler_hash.patch",
     "deepep_cpu_offload.patch",
     "deepep_direct_clos_eid.patch",
+    "deepep_l0_mesh.patch",
 )
 
 
@@ -104,8 +105,8 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         )
         stext = replace_exact(
             stext,
-            "libraries = ['ascendcl', 'hcomm', 'torch_npu', 'topoaddrinfo']",
-            "libraries = ['ascendcl', 'hcomm', 'torch_npu', 'topoaddrinfo', 'c10', 'torch', 'torch_cpu', 'torch_python']",
+            "libraries = ['ascendcl', 'hccl', 'hcomm', 'torch_npu', 'topoaddrinfo']",
+            "libraries = ['ascendcl', 'hccl', 'hcomm', 'torch_npu', 'topoaddrinfo', 'c10', 'torch', 'torch_cpu', 'torch_python']",
             context="deep_ep libraries",
         )
         cxx11_flag = f"'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',"
