@@ -180,22 +180,25 @@ index 5491f41..18cdc6e 100644
            py::arg("num_ranks"), py::arg("num_scaleup_ranks"),
            py::arg("num_scaleup_jetties") = 64, py::arg("num_scaleout_jetties") = 0,
 diff --git a/deep_ep/buffers/engram.py b/deep_ep/buffers/engram.py
-index fefa75d..af79be8 100644
+index fefa75d..204dfe4 100644
 --- a/deep_ep/buffers/engram.py
 +++ b/deep_ep/buffers/engram.py
-@@ -1,4 +1,11 @@
+@@ -1,4 +1,14 @@
 +import contextlib
 +import ctypes
++import errno
  import functools
 +import logging
 +import mmap
 +import os
 +import platform
++import re
 +import tempfile
++from concurrent.futures import ThreadPoolExecutor
  from typing import Callable, List, Optional, Tuple
  
  import torch
-@@ -11,6 +18,197 @@ from .base import BufferBase
+@@ -11,6 +21,338 @@ from .base import BufferBase
  from .. import comm
  from ..utils.math import align
  
@@ -209,8 +212,13 @@ index fefa75d..af79be8 100644
 +_MAP_ANONYMOUS = mmap.MAP_ANONYMOUS
 +_MAP_FIXED = 0x10
 +_MAP_POPULATE = 0x08000
++_MADV_DONTFORK = getattr(mmap, 'MADV_DONTFORK', 10)
 +_MADV_HUGEPAGE = getattr(mmap, 'MADV_HUGEPAGE', 14)
++_MADV_DONTDUMP = getattr(mmap, 'MADV_DONTDUMP', 16)
 +_MADV_POPULATE_WRITE = 23
++_MADV_COLLAPSE = 25
++_POPULATE_CHUNK = 1 << 30
++_POPULATE_MAX_WORKERS = 16
 +_MFD_CLOEXEC = getattr(os, 'MFD_CLOEXEC', 0x0001)
 +_MFD_HUGETLB = getattr(os, 'MFD_HUGETLB', 0x0004)
 +_MFD_HUGE_2MB = getattr(os, 'MFD_HUGE_2MB', 21 << 26)
@@ -308,6 +316,46 @@ index fefa75d..af79be8 100644
 +                )
 +
 +
++def _protect_mapping(ptr: int, size: int) -> None:
++    """Keep pinned Engram host mappings out of fork() COW and core dumps."""
++    lib = _libc()
++    for advice in (_MADV_DONTFORK, _MADV_DONTDUMP):
++        lib.madvise(ctypes.c_void_p(ptr), size, advice)
++
++
++def _mbind_interleave(ptr: int, size: int) -> None:
++    """Best-effort VMA-level MPOL_INTERLEAVE across MPOL_F_MEMS_ALLOWED nodes."""
++    syscalls = _SYS_MEMPOLICY_BY_ARCH.get(platform.machine())
++    if syscalls is None:
++        return
++    sys_mbind, sys_get, _ = syscalls
++    lib = _libc()
++    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
++    nwords = _MAX_NUMA_NODES // word_bits
++    allowed_mask = (ctypes.c_ulong * nwords)()
++    try:
++        rc = lib.syscall(
++            ctypes.c_long(sys_get),
++            ctypes.c_void_p(0),
++            ctypes.byref(allowed_mask),
++            ctypes.c_ulong(_MAX_NUMA_NODES),
++            ctypes.c_void_p(0),
++            ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED),
++        )
++        if rc == 0 and any(allowed_mask):
++            lib.syscall(
++                ctypes.c_long(sys_mbind),
++                ctypes.c_void_p(ptr),
++                ctypes.c_ulong(size),
++                ctypes.c_int(_MPOL_INTERLEAVE),
++                ctypes.byref(allowed_mask),
++                ctypes.c_ulong(_MAX_NUMA_NODES),
++                ctypes.c_uint(0),
++            )
++    except OSError:
++        pass
++
++
 +def _mmap_aligned(fd: int, size: int, alignment: int, *, hugepage_advise: bool = False) -> int:
 +    """Map ``fd`` at an ``alignment``-aligned virtual address and trim slack VMAs."""
 +    lib = _libc()
@@ -328,18 +376,113 @@ index fefa75d..af79be8 100644
 +    raw_end = raw + raw_size
 +    if tail < raw_end:
 +        lib.munmap(ctypes.c_void_p(tail), raw_end - tail)
++    _protect_mapping(aligned, size)
 +    if hugepage_advise:
 +        lib.madvise(ctypes.c_void_p(aligned), size, _MADV_HUGEPAGE)
 +    return int(aligned)
 +
 +
 +def _populate_mapping(ptr: int, size: int) -> None:
-+    """Populate backing pages once on the owner to avoid multi-rank fault storms."""
-+    lib = _libc()
-+    if lib.madvise(ctypes.c_void_p(ptr), size, _MADV_POPULATE_WRITE) == 0:
++    """Populate backing pages once on the owner using parallel 1 GiB chunks."""
++    if size <= 0:
 +        return
-+    # Linux < 5.14 lacks MADV_POPULATE_WRITE: zero-touch every page in C.
-+    lib.memset(ctypes.c_void_p(ptr), 0, size)
++    lib = _libc()
++    use_madvise = lib.madvise(ctypes.c_void_p(ptr), min(size, mmap.PAGESIZE), _MADV_POPULATE_WRITE) == 0
++
++    def _touch_chunk(span: Tuple[int, int]) -> None:
++        start, length = span
++        if use_madvise and lib.madvise(ctypes.c_void_p(ptr + start), length, _MADV_POPULATE_WRITE) == 0:
++            return
++        # Linux < 5.14 lacks MADV_POPULATE_WRITE: zero-touch every page in C.
++        lib.memset(ctypes.c_void_p(ptr + start), 0, length)
++
++    chunks = [(off, min(_POPULATE_CHUNK, size - off)) for off in range(0, size, _POPULATE_CHUNK)]
++    if len(chunks) <= 1:
++        _touch_chunk(chunks[0])
++        return
++    workers = min(_POPULATE_MAX_WORKERS, len(chunks), max(1, os.cpu_count() or 8))
++    with ThreadPoolExecutor(max_workers=workers) as pool:
++        list(pool.map(_touch_chunk, chunks))
++
++
++def _collapse_thp(ptr: int, size: int) -> None:
++    """Best-effort synchronous 2 MiB THP collapse before CANN pins the pages (Linux 6.1+)."""
++    if size < _HUGE_2M:
++        return
++    lib = _libc()
++    for off in range(0, size, _POPULATE_CHUNK):
++        length = min(_POPULATE_CHUNK, size - off)
++        for _ in range(2):
++            if lib.madvise(ctypes.c_void_p(ptr + off), length, _MADV_COLLAPSE) == 0:
++                break
++            err = ctypes.get_errno()
++            if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
++                return
++            if err != errno.EAGAIN:
++                break
++
++
++def _check_host_pages(ptr: int, mapped_size: int, requested_size: int, backing: str) -> None:
++    """Inspect /proc/self/smaps and numa_maps and warn on low hugepage coverage."""
++    end = ptr + mapped_size
++    huge_bytes = 0
++    numa_pages: dict[str, int] = {}
++    try:
++        mine = False
++        vma_size = 0
++        vma_hugetlb = False
++        with open('/proc/self/smaps', encoding='utf-8') as f:
++            for line in f:
++                head = line.split(maxsplit=1)[0]
++                if '-' in head:
++                    try:
++                        start = int(head.split('-', 1)[0], 16)
++                    except ValueError:
++                        mine = False
++                        continue
++                    mine = ptr <= start < end
++                    vma_size = 0
++                    vma_hugetlb = False
++                elif mine:
++                    if line.startswith('Size:'):
++                        vma_size = int(line.split()[1]) << 10
++                    elif line.startswith('KernelPageSize:'):
++                        if (int(line.split()[1]) << 10) >= _HUGE_2M:
++                            vma_hugetlb = True
++                            huge_bytes += vma_size
++                    elif not vma_hugetlb and line.startswith(('ShmemPmdMapped:', 'Shared_Hugetlb:', 'Private_Hugetlb:')):
++                        huge_bytes += int(line.split()[1]) << 10
++    except OSError:
++        huge_bytes = -1
++    try:
++        with open('/proc/self/numa_maps', encoding='utf-8') as f:
++            for line in f:
++                try:
++                    start = int(line.split(maxsplit=1)[0], 16)
++                except ValueError:
++                    continue
++                if ptr <= start < end:
++                    for node, count in re.findall(r' N(\d+)=(\d+)', line):
++                        numa_pages[node] = numa_pages.get(node, 0) + int(count)
++    except OSError:
++        pass
++
++    if huge_bytes >= 0 and mapped_size > 0:
++        ratio = min(1.0, huge_bytes / mapped_size)
++        _LOGGER.info(
++            'Engram shared CPU table ready: backing=%s bytes=%d (requested=%d) hugepage_coverage=%.1f%% numa=%s',
++            backing, mapped_size, requested_size, ratio * 100.0, numa_pages or 'unknown',
++        )
++        if mapped_size >= _HUGE_2M and ratio < 0.90:
++            _LOGGER.warning(
++                'Engram shared CPU table only got %.1f%% hugepages (backing=%s, %.2f GiB). '
++                'Small 4 KiB pages severely slow aclrtHostRegisterV2 on x86_64; check '
++                '/sys/kernel/mm/transparent_hugepage/shmem_enabled or provision 2 MiB/1 GiB HugeTLB pages.',
++                ratio * 100.0, backing, mapped_size / (1 << 30),
++            )
++    else:
++        _LOGGER.info('Engram shared CPU table ready: backing=%s bytes=%d (requested=%d)',
++                     backing, mapped_size, requested_size)
 +
 +
 +def _try_create_hugetlb_memfd(name: str, huge_flag: int, aligned_size: int) -> Optional[Tuple[int, int]]:
@@ -355,6 +498,7 @@ index fefa75d..af79be8 100644
 +        if ptr in (None, _MMAP_FAILED):
 +            os.close(fd)
 +            return None
++        _protect_mapping(int(ptr), aligned_size)
 +        return fd, int(ptr)
 +    except OSError:
 +        if fd >= 0:
@@ -393,7 +537,7 @@ index fefa75d..af79be8 100644
  
  def _accept_legacy_storage_size(init):
      @functools.wraps(init)
-@@ -24,13 +222,128 @@ def _accept_legacy_storage_size(init):
+@@ -24,13 +366,133 @@ def _accept_legacy_storage_size(init):
      return wrapper
  
  
@@ -439,7 +583,9 @@ index fefa75d..af79be8 100644
 +                                fd = os.memfd_create('engram-thp-', _MFD_CLOEXEC)
 +                                os.ftruncate(fd, sz_thp)
 +                                ptr = _mmap_aligned(fd, sz_thp, _HUGE_2M, hugepage_advise=True)
++                                _mbind_interleave(ptr, sz_thp)
 +                                _populate_mapping(ptr, sz_thp)
++                                _collapse_thp(ptr, sz_thp)
 +                                mapped_size = sz_thp
 +                                backing = 'thp2m'
 +                            except OSError:
@@ -471,6 +617,9 @@ index fefa75d..af79be8 100644
 +        if backing == 'shm':
 +            with open(path, 'r+b') as table:
 +                shm_mapping = mmap.mmap(table.fileno(), mapped_size, flags=_MAP_SHARED)
++            for advice in (_MADV_DONTFORK, _MADV_DONTDUMP):
++                with contextlib.suppress(OSError):
++                    shm_mapping.madvise(advice)
 +            tensor = torch.frombuffer(shm_mapping, dtype=torch.uint8)
 +            result = _MappedHostTable(tensor, backing, shm_mapping=shm_mapping)
 +            shm_mapping = None
@@ -483,6 +632,7 @@ index fefa75d..af79be8 100644
 +                        err = ctypes.get_errno()
 +                        raise OSError(err, f'peer {backing} mmap failed size={mapped_size}: {os.strerror(err)}')
 +                    ptr = int(raw_ptr)
++                    _protect_mapping(ptr, mapped_size)
 +                else:
 +                    ptr = _mmap_aligned(fd, mapped_size, _HUGE_2M, hugepage_advise=True)
 +            buf = (ctypes.c_uint8 * mapped_size).from_address(ptr)
@@ -492,8 +642,7 @@ index fefa75d..af79be8 100644
 +
 +        dist.barrier(group)
 +        if owner:
-+            _LOGGER.info('Engram shared CPU table ready: backing=%s bytes=%d (requested=%d)',
-+                         backing, mapped_size, size)
++            _check_host_pages(result.tensor.data_ptr(), mapped_size, size, backing)
 +        return result
 +    except BaseException:
 +        if result is not None:
@@ -523,7 +672,7 @@ index fefa75d..af79be8 100644
      barrier = comm.barrier
      get_comm_stream = comm.get_comm_stream
      get_physical_domain_size = comm.get_physical_domain_size
-@@ -55,12 +368,10 @@ class EngramBuffer(BufferBase):
+@@ -55,12 +517,10 @@ class EngramBuffer(BufferBase):
          ``num_rdma_storage_size`` is accepted as a legacy keyword alias for
          ``num_rdma_storage_bytes``.
  
@@ -539,7 +688,7 @@ index fefa75d..af79be8 100644
          if sl_idx is not None or num_allocated_qps != 0 or qp_depth != 0 or restrict_rd_atomic:
              raise NotImplementedError('RDMA service levels and QP configuration are not implemented on Ascend')
          alignment = _C.get_num_allocation_alignment()
-@@ -72,27 +383,51 @@ class EngramBuffer(BufferBase):
+@@ -72,27 +532,51 @@ class EngramBuffer(BufferBase):
          self.num_ranks = group.size()
          self.num_gpu_bytes = num_gpu_bytes
          self.num_rdma_storage_bytes = num_rdma_storage_bytes

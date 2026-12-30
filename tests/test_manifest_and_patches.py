@@ -261,7 +261,12 @@ def test_deepep_source_patch_order(monkeypatch):
     for token in (
         "_MFD_HUGE_1GB",
         "_MFD_HUGE_2MB",
+        "_MADV_DONTFORK",
+        "_MADV_DONTDUMP",
+        "_MADV_COLLAPSE",
         "_interleave_mempolicy",
+        "_check_host_pages",
+        "ThreadPoolExecutor",
         "fallocate",
         "DEEP_EP_ENGRAM_DISABLE_HUGE1G",
         "host_table->nbytes()) >= num_rdma_storage_bytes * num_ranks",
