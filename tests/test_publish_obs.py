@@ -122,7 +122,7 @@ def test_workflow_names_artifact_and_run_from_the_cann_image() -> None:
         "          path: dist/release/*"
     ) in workflow
     assert (
-        "          pattern: ${{ needs.l2-l3-cpu-build.outputs.artifact_prefix }}-*\n"
+        "          pattern: ${{ needs.build-ops.outputs.artifact_prefix }}-*\n"
         "          path: dist/artifacts"
     ) in workflow
     assert "ubuntu-24.04-arm" in workflow

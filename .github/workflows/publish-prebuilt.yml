@@ -1,0 +1,112 @@
+name: Publish Prebuilt Wheels
+
+run-name: Publish prebuilt · ${{ inputs.from_run_id || 'external' }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_run_id:
+        description: "Optional GitHub Actions run ID in this repo whose deep-build-a5-* artifacts to download and publish"
+        required: false
+        default: ""
+      sha256sums_urls:
+        description: "Optional comma/newline-separated HTTPS URL(s) to SHA256SUMS files with sibling .whl files (manifest packages only)"
+        required: false
+        default: ""
+      expected_sums_sha256:
+        description: "Optional comma/newline-separated SHA-256 digest(s) pinning each SHA256SUMS URL 1:1"
+        required: false
+        default: ""
+      overwrite:
+        description: "Overwrite existing OBS objects (only for replacing a wheel with the same filename)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Verify downloads, SHA256SUMS, and ABI gate without uploading to OBS"
+        type: boolean
+        default: false
+
+concurrency:
+  group: publish-prebuilt-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-prebuilt:
+    name: Verify & Publish Prebuilt Wheels to Huawei OBS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ascend-pypi-release
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download artifacts from prior CI run
+        if: inputs.from_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_RUN_ID: ${{ inputs.from_run_id }}
+        run: |
+          set -euo pipefail
+          META=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN_ID" --jq '[.path, .head_repository.full_name, .event] | @tsv')
+          IFS=$'\t' read -r RUN_PATH HEAD_REPO RUN_EVENT <<< "$META"
+          echo "Verified source run $FROM_RUN_ID: path=$RUN_PATH repo=$HEAD_REPO event=$RUN_EVENT"
+          if [ "$RUN_PATH" != ".github/workflows/ci.yml" ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "Refusing artifacts from untrusted run ($RUN_PATH / $HEAD_REPO)" >&2
+            exit 1
+          fi
+          mkdir -p dist/from_run
+          gh run download "$FROM_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern "deep-build-a5-*" -D dist/from_run
+          find dist/from_run -maxdepth 3 -ls
+      - name: Stage and verify prebuilt wheels (whitelist + SHA256)
+        env:
+          FROM_RUN_ID: ${{ inputs.from_run_id }}
+          SHA256SUMS_URLS: ${{ inputs.sha256sums_urls }}
+          EXPECTED_SUMS_SHA256: ${{ inputs.expected_sums_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SHA256SUMS_URLS" ]; then
+            for tok in ${SHA256SUMS_URLS//,/ }; do
+              [ -n "$tok" ] && echo "::add-mask::$tok"
+            done
+          fi
+          ARGS=(--out dist/release)
+          if [ -n "$FROM_RUN_ID" ]; then
+            ARGS+=(--merge-dir dist/from_run)
+          fi
+          if [ -n "$SHA256SUMS_URLS" ]; then
+            ARGS+=(--sha256sums-url "$SHA256SUMS_URLS")
+          fi
+          if [ -n "$EXPECTED_SUMS_SHA256" ]; then
+            ARGS+=(--expected-sums-sha256 "$EXPECTED_SUMS_SHA256")
+          fi
+          python3 build/download_prebuilt.py "${ARGS[@]}"
+          (cd dist/release && sha256sum -c SHA256SUMS)
+          ls -lh dist/release/
+      - name: Run strict ABI gate (GLIBC <= 2.35, no RPATH/libstdc++)
+        run: |
+          set -euo pipefail
+          python3 tests/test_wheel_abi.py --max-glibc 2.35 dist/release/*.whl
+      - name: Install OBS SDK
+        if: ${{ !inputs.dry_run }}
+        run: python3 -m pip install --quiet "esdk-obs-python==3.26.6"
+      - name: Upload verified wheels to OBS
+        if: ${{ !inputs.dry_run }}
+        env:
+          OBS_ACCESS_KEY_ID: ${{ secrets.OBS_ACCESS_KEY_ID }}
+          OBS_SECRET_ACCESS_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
+          OBS_BUCKET: ${{ vars.OBS_BUCKET }}
+          OBS_ENDPOINT: ${{ vars.OBS_ENDPOINT }}
+          OBS_PYPI_PREFIX: ${{ vars.OBS_PYPI_PREFIX }}
+          OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          ARGS=(--dist dist/release)
+          if [ "${OVERWRITE}" = "true" ]; then
+            ARGS+=(--overwrite)
+          fi
+          python3 build/publish_obs.py "${ARGS[@]}"

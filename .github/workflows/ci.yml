@@ -5,11 +5,6 @@ name: CI
 run-name: ${{ inputs.build_image || 'SWR CANN 9.3.0 nightly' }} · ${{ github.ref_name }}
 
 on:
-  # Push triggers stay disabled until the ARM64 hosted build passes end to end.
-  # Re-enable this block once a tagged build succeeds.
-  # push:
-  #   branches: [main]
-  #   tags: ["public-release-*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -65,12 +60,17 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref || (github.event_name == 'workflow_dispatch' && (inputs.build_image || 'default') || github.run_id) }}
   cancel-in-progress: false
 
+env:
+  BUILD_IMAGE: ${{ inputs.build_image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12' }}
+
 jobs:
   l1-static-checks:
     name: L1 Manifest, Patches & Syntax
     runs-on: ubuntu-latest
     outputs:
-      arch_matrix: ${{ steps.arch.outputs.matrix }}
+      arch_matrix: ${{ steps.plan.outputs.arch_matrix }}
+      precompile_matrix: ${{ steps.plan.outputs.precompile_matrix }}
+      jit_cache: ${{ steps.plan.outputs.jit_cache }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,68 +79,85 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pytest
-        run: python3 -m pip install --quiet pytest
+        run: python3 -m pip install --quiet pytest pyyaml
       - name: Run L1 unit tests
-        run: pytest -sv tests/test_manifest_and_patches.py tests/test_megamoe_profiles.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py tests/test_compiler_selection.py tests/test_watch_vllm_ascend.py
-      - name: Resolve target architectures
-        id: arch
+        run: pytest -sv tests/test_manifest_and_patches.py tests/test_megamoe_profiles.py tests/test_publish_obs.py tests/test_publish_prebuilt.py tests/test_merge_jit_shards.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py tests/test_compiler_selection.py tests/test_watch_vllm_ascend.py
+      - name: Validate workflow YAML & shell syntax
+        run: |
+          bash -n scripts/build_all.sh
+          python3 -c "import glob, yaml; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml')]"
+      - name: Resolve build matrix & core-config shards
+        id: plan
         env:
           INPUT_ARCH: ${{ inputs.arch || 'all' }}
+          INPUT_JIT_CACHE: ${{ inputs.jit_cache }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          case "$INPUT_ARCH" in
-            aarch64)
-              MATRIX='[{"arch":"aarch64","runner":"ubuntu-24.04-arm"}]'
-              ;;
-            x86_64)
-              MATRIX='[{"arch":"x86_64","runner":"ubuntu-24.04"}]'
-              ;;
-            all)
-              MATRIX='[{"arch":"aarch64","runner":"ubuntu-24.04-arm"},{"arch":"x86_64","runner":"ubuntu-24.04"}]'
-              ;;
-            *)
-              echo "Unsupported arch: $INPUT_ARCH" >&2
-              exit 2
-              ;;
-          esac
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
 
-  l2-l3-cpu-build:
-    name: L2/L3 Pure-CPU Wheels & JIT Cache Build (${{ matrix.arch }})
+          arch_in = os.environ.get("INPUT_ARCH", "all")
+          entries = {
+              "aarch64": {"arch": "aarch64", "runner": "ubuntu-24.04-arm"},
+              "x86_64": {"arch": "x86_64", "runner": "ubuntu-24.04"},
+          }
+          if arch_in == "all":
+              arches = [entries["aarch64"], entries["x86_64"]]
+          elif arch_in in entries:
+              arches = [entries[arch_in]]
+          else:
+              raise SystemExit(f"Unsupported arch: {arch_in}")
+
+          event = os.environ.get("EVENT_NAME", "")
+          jit_cache = True if event != "workflow_dispatch" else (
+              os.environ.get("INPUT_JIT_CACHE", "true").strip().lower() == "true"
+          )
+
+          manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+          core_configs = manifest.get("target", {}).get("core_configs") or [[32, 64]]
+          precompile = [
+              {
+                  **entry,
+                  "core_config": f"{int(aic)}:{int(vec)}",
+                  "core_slug": f"{int(aic)}-{int(vec)}",
+              }
+              for entry in arches
+              for aic, vec in core_configs
+          ]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"arch_matrix={json.dumps(arches)}\n")
+              fh.write(f"precompile_matrix={json.dumps(precompile)}\n")
+              fh.write(f"jit_cache={'true' if jit_cache else 'false'}\n")
+          PY
+
+  build-ops:
+    name: L2 Pure-CPU Operator Wheels (${{ matrix.arch }})
     needs: l1-static-checks
-    # Tag pushes run the full build. A manual dispatch runs it on any ref so the
-    # ARM64/x86_64 pipelines can be exercised on main before cutting a release tag.
     if: startsWith(github.ref, 'refs/tags/public-release-') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.l1-static-checks.outputs.arch_matrix) }}
-    # GitHub-hosted runners (4 vCPU / 16 GB RAM / ~72 GB root disk).
     runs-on: ${{ matrix.runner }}
-    # The 3-core-config (28/32/36) JIT precompile takes ~225-330 min on 4 vCPU.
-    timeout-minutes: 360
+    timeout-minutes: 90
     outputs:
-      # Shared with publish-obs so it can download all matrix artifacts for this CANN tag.
       artifact_prefix: ${{ steps.artifact.outputs.prefix }}
     permissions:
       contents: read
-    env:
-      # The tag is the single source for the wheel version suffix. The inputs
-      # context is empty for push events, so repeat the default reference as a
-      # fallback. A trailing @sha256 digest may be appended to pin the pull.
-      BUILD_IMAGE: ${{ inputs.build_image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Derive CANN baseline from image tag
         run: python3 scripts/parse_cann_image.py --image "$BUILD_IMAGE" --github-env "$GITHUB_ENV"
-      # Separate step: variables written to GITHUB_ENV are not visible inside
-      # the step that wrote them.
-      - name: Name the build artifact
+      - name: Name the build artifacts
         id: artifact
         run: |
           echo "prefix=deep-build-a5-${DEEP_CANN_SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "name=deep-build-a5-${DEEP_CANN_SUFFIX}-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
+          echo "ops_name=ops-wheels-${DEEP_CANN_SUFFIX}-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
       - name: Resolve package selection
         env:
           INPUT_DEEP_GEMM: ${{ inputs.deep_gemm }}
@@ -150,8 +167,6 @@ jobs:
           INPUT_TILE_KERNELS: ${{ inputs.tile_kernels }}
           INPUT_JIT_CACHE: ${{ inputs.jit_cache }}
         run: python3 scripts/select_packages.py --event "$GITHUB_EVENT_NAME" --github-env "$GITHUB_ENV"
-      # The CANN image is ~6.4 GB compressed (~15 GB unpacked). Removing the
-      # preinstalled SDKs/toolcache frees ~30 GB so the pull and build fit.
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
@@ -164,26 +179,15 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           EXPECTED=$(python3 -c "import json; print(json.load(open('manifest.json'))['release_tag'])")
           test "$TAG" = "$EXPECTED" || { echo "Tag $TAG != manifest release_tag $EXPECTED"; exit 1; }
-      - name: Show runner capacity
-        run: |
-          uname -m
-          nproc
-          free -h
-          df -h /
       - name: Pull CANN build image
         run: docker pull "$BUILD_IMAGE"
-      - name: Build wheels and JIT cache inside CPU container
+      - name: Build operator wheels inside CPU container
         run: |
-          # Source the toolkit explicitly instead of trusting the entrypoint:
-          # `docker run` keeps the entrypoint, but running with an overridden
-          # entrypoint or a different image must not silently lose CANN. The
-          # ordering mirrors the SWR image entrypoint, including the ATB
-          # --cxx_abi flag. MAX_JOBS is capped below nproc to keep peak memory
-          # under 16 GB.
           docker run --rm --security-opt seccomp=unconfined \
             -v "$PWD:/repo" \
             -w /repo \
             -e MAX_JOBS=3 \
+            -e BUILD_STAGE=ops \
             -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
             -e PACKAGES="$PACKAGES" \
             -e DEEP_CANN_VERSION="$DEEP_CANN_VERSION" \
@@ -191,8 +195,6 @@ jobs:
             -e DEEP_CANN_IMAGE="$BUILD_IMAGE" \
             "$BUILD_IMAGE" \
             bash -c '
-              # Vendor set_env.sh scripts are not `set -u` safe, so enable it
-              # only after sourcing them.
               set -eo pipefail
               source /usr/local/Ascend/ascend-toolkit/set_env.sh
               if [ -f /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh ]; then
@@ -204,33 +206,203 @@ jobs:
               set -u
               bash scripts/install_system_deps.sh
               python3 build/install_deps.py
-              echo "== toolchain =="
-              python3 --version
-              ldd --version 2>&1 | head -1 || true
-              g++-13 --version 2>&1 | head -1 || g++-12 --version 2>&1 | head -1 || g++ --version 2>&1 | head -1 || true
-              bisheng --version 2>&1 | head -1 || true
               bash scripts/build_all.sh
             '
-      # The container runs as root; hand the workspace back to the runner user
-      # or the post-job checkout cleanup fails with permission errors.
+      - name: Restore workspace ownership
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+      - name: Upload operator wheels for JIT shards
+        if: needs.l1-static-checks.outputs.jit_cache == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.ops_name }}
+          path: dist/wheels/*.whl
+      - name: Upload release artifacts (operator-only run)
+        if: needs.l1-static-checks.outputs.jit_cache != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: dist/release/*
+
+  precompile-jit:
+    name: L3 JIT Precompile (${{ matrix.arch }} · ${{ matrix.core_config }})
+    needs: [l1-static-checks, build-ops]
+    if: >-
+      (startsWith(github.ref, 'refs/tags/public-release-') || github.event_name == 'workflow_dispatch')
+      && needs.l1-static-checks.outputs.jit_cache == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.l1-static-checks.outputs.precompile_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    # Each single core-config shard takes ~65-115 min on 4 vCPU.
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Derive CANN baseline from image tag
+        run: python3 scripts/parse_cann_image.py --image "$BUILD_IMAGE" --github-env "$GITHUB_ENV"
+      - name: Download operator wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: ops-wheels-${{ env.DEEP_CANN_SUFFIX }}-${{ matrix.arch }}
+          path: dist/wheels
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: true
+          docker-images: true
+          swap-storage: false
+      - name: Pull CANN build image
+        run: docker pull "$BUILD_IMAGE"
+      - name: Precompile JIT cache shard (${{ matrix.core_config }})
+        run: |
+          docker run --rm --security-opt seccomp=unconfined \
+            -v "$PWD:/repo" \
+            -w /repo \
+            -e BUILD_STAGE=precompile-jit \
+            -e CORE_CONFIGS="${{ matrix.core_config }}" \
+            -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            -e DEEP_CANN_VERSION="$DEEP_CANN_VERSION" \
+            -e DEEP_CANN_BUILD="$DEEP_CANN_BUILD" \
+            -e DEEP_CANN_IMAGE="$BUILD_IMAGE" \
+            "$BUILD_IMAGE" \
+            bash -c '
+              set -eo pipefail
+              source /usr/local/Ascend/ascend-toolkit/set_env.sh
+              if [ -f /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh ]; then
+                source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh
+              fi
+              if [ -f /usr/local/Ascend/nnal/atb/set_env.sh ]; then
+                source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}
+              fi
+              set -u
+              bash scripts/install_system_deps.sh
+              python3 build/install_deps.py
+              bash scripts/build_all.sh
+            '
+      - name: Restore workspace ownership
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+      - name: Archive JIT shard
+        run: |
+          mkdir -p dist/shards
+          tar -cf "dist/shards/jit-shard-${{ matrix.core_slug }}.tar" -C dist/work dg_jit tilelang ep_jit
+          ls -lh "dist/shards/jit-shard-${{ matrix.core_slug }}.tar"
+      - name: Upload JIT shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: jit-shard-${{ env.DEEP_CANN_SUFFIX }}-${{ matrix.arch }}-${{ matrix.core_slug }}
+          path: dist/shards/jit-shard-${{ matrix.core_slug }}.tar
+
+  pack-release:
+    name: L3 Pack & Verify Unified Release (${{ matrix.arch }})
+    needs: [l1-static-checks, build-ops, precompile-jit]
+    if: >-
+      (startsWith(github.ref, 'refs/tags/public-release-') || github.event_name == 'workflow_dispatch')
+      && needs.l1-static-checks.outputs.jit_cache == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.l1-static-checks.outputs.arch_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Derive CANN baseline from image tag
+        run: python3 scripts/parse_cann_image.py --image "$BUILD_IMAGE" --github-env "$GITHUB_ENV"
+      - name: Download operator wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: ops-wheels-${{ env.DEEP_CANN_SUFFIX }}-${{ matrix.arch }}
+          path: dist/wheels
+      - name: Download all core-config JIT shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: jit-shard-${{ env.DEEP_CANN_SUFFIX }}-${{ matrix.arch }}-*
+          merge-multiple: true
+          path: dist/shards
+      - name: Merge JIT shards in manifest core_configs order
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+
+          manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+          core_configs = manifest["target"]["core_configs"]
+          cmd = [sys.executable, "build/merge_jit_shards.py", "--out", "dist/work"]
+          for aic, vec in core_configs:
+              shard = Path("dist/shards") / f"jit-shard-{int(aic)}-{int(vec)}.tar"
+              if not shard.is_file():
+                  raise SystemExit(f"Missing expected JIT shard: {shard}")
+              cmd += ["--shard", str(shard)]
+          subprocess.run(cmd, check=True)
+          PY
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: true
+          docker-images: true
+          swap-storage: false
+      - name: Pull CANN build image
+        run: docker pull "$BUILD_IMAGE"
+      - name: Pack deep-jit-cache-a5 & verify integrity inside CPU container
+        run: |
+          docker run --rm --security-opt seccomp=unconfined \
+            -v "$PWD:/repo" \
+            -w /repo \
+            -e BUILD_STAGE=pack-jit \
+            -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            -e DEEP_CANN_VERSION="$DEEP_CANN_VERSION" \
+            -e DEEP_CANN_BUILD="$DEEP_CANN_BUILD" \
+            -e DEEP_CANN_IMAGE="$BUILD_IMAGE" \
+            "$BUILD_IMAGE" \
+            bash -c '
+              set -eo pipefail
+              source /usr/local/Ascend/ascend-toolkit/set_env.sh
+              if [ -f /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh ]; then
+                source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh
+              fi
+              if [ -f /usr/local/Ascend/nnal/atb/set_env.sh ]; then
+                source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}
+              fi
+              set -u
+              if ! command -v readelf >/dev/null 2>&1; then
+                apt-get -o DPkg::Lock::Timeout=120 update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends binutils
+              fi
+              python3 build/install_deps.py
+              bash scripts/build_all.sh
+            '
       - name: Restore workspace ownership
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.artifact.outputs.name }}
+          name: deep-build-a5-${{ env.DEEP_CANN_SUFFIX }}-${{ matrix.arch }}
           path: dist/release/*
 
   publish-obs:
     name: Publish wheels to Huawei OBS
-    needs: l2-l3-cpu-build
-    # A manual dispatch publishes when the publish_obs input is ticked, on any
-    # ref; release-tag refs publish unconditionally (including tag pushes once
-    # push triggers are re-enabled).
+    needs: [l1-static-checks, build-ops, pack-release]
+    # Run when build-ops succeeded and pack-release either succeeded (jit_cache=true)
+    # or was skipped (operator-only build).
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.publish_obs)
-      || startsWith(github.ref, 'refs/tags/public-release-')
+      !cancelled()
+      && needs.l1-static-checks.result == 'success'
+      && needs.build-ops.result == 'success'
+      && ((needs.l1-static-checks.outputs.jit_cache == 'true' && needs.pack-release.result == 'success')
+          || (needs.l1-static-checks.outputs.jit_cache != 'true' && needs.pack-release.result == 'skipped'))
+      && ((github.event_name == 'workflow_dispatch' && inputs.publish_obs)
+          || startsWith(github.ref, 'refs/tags/public-release-'))
     runs-on: ubuntu-24.04
     environment: ascend-pypi-release
     permissions:
@@ -242,7 +414,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: ${{ needs.l2-l3-cpu-build.outputs.artifact_prefix }}-*
+          pattern: ${{ needs.build-ops.outputs.artifact_prefix }}-*
           path: dist/artifacts
       - name: Merge and verify multi-arch release artifacts
         run: |

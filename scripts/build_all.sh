@@ -15,8 +15,20 @@ ARCH=$(uname -m)
 PLAT=${PLAT:-manylinux_2_35_${ARCH}}
 CORE_CONFIGS=${CORE_CONFIGS:-"32:64,36:72,28:56"}
 PATCH_REV=${PATCH_REV:-}
+BUILD_STAGE=${BUILD_STAGE:-all}
 WORKERS=${WORKERS:-$(nproc)}
 (( WORKERS > 16 )) && WORKERS=16
+
+case "$BUILD_STAGE" in
+  all|ops|precompile-jit|pack-jit) ;;
+  *) echo "Unknown BUILD_STAGE '$BUILD_STAGE'; valid: all, ops, precompile-jit, pack-jit" >&2; exit 2 ;;
+esac
+if [ "$BUILD_STAGE" = "precompile-jit" ] || [ "$BUILD_STAGE" = "pack-jit" ]; then
+  if ! wants deep-jit-cache-a5; then
+    echo "BUILD_STAGE=$BUILD_STAGE requires deep-jit-cache-a5 in PACKAGES (got: $PACKAGES)" >&2
+    exit 2
+  fi
+fi
 
 ALL_PACKAGES="deep-gemm-ascend,deep-ep-ascend,deep-select-ascend,flash-mla-ascend,tile-kernels,deep-jit-cache-a5"
 WHEEL_PACKAGES="deep-gemm-ascend,deep-ep-ascend,deep-select-ascend,flash-mla-ascend,tile-kernels"
@@ -53,10 +65,10 @@ mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 mkdir -p "$OUT_DIR/wheels" "$OUT_DIR/cache" "$OUT_DIR/work" "$OUT_DIR/release"
 
-echo "=== PACKAGES: $PACKAGES ==="
+echo "=== PACKAGES: $PACKAGES (BUILD_STAGE=$BUILD_STAGE) ==="
 
 echo "=== [0/6] Preflight toolchain & ABI environment ==="
-REPO_ROOT="$REPO_ROOT" python3 - <<'PY'
+REPO_ROOT="$REPO_ROOT" BUILD_STAGE="$BUILD_STAGE" python3 - <<'PY'
 import json, os, platform, sys
 from pathlib import Path
 import torch, torch_npu, tilelang
@@ -107,11 +119,13 @@ assert actual_core == expected_core, (
 
 # DeepGEMM/DeepEP need C++20 <format>, which libstdc++ only ships from GCC 13.
 # Fail here instead of ten minutes into the build with "fatal error: format".
-try:
-    cxx, _ = select_cxx20_compiler(cann_home(), require_format=True)
-except RuntimeError as exc:
-    raise SystemExit(f"[PREFLIGHT ERROR] {exc}")
-print(f"[PREFLIGHT] C++ compiler: {cxx}")
+stage = os.environ.get("BUILD_STAGE", "all")
+if stage in ("all", "ops"):
+    try:
+        cxx, _ = select_cxx20_compiler(cann_home(), require_format=True)
+    except RuntimeError as exc:
+        raise SystemExit(f"[PREFLIGHT ERROR] {exc}")
+    print(f"[PREFLIGHT] C++ compiler: {cxx}")
 if (expected_cann, expected_build) != (tgt["cann"], tgt.get("cann_build") or ""):
     print(
         f"[PREFLIGHT] CANN baseline from environment: {expected_cann} "
@@ -125,23 +139,26 @@ PY
 
 # DeepGEMM-Ascend compiles DeepJIT, whose exception.hpp includes
 # <elfutils/libdwfl.h>. Fail here instead of ten minutes into the build.
-if wants deep-gemm-ascend && [ ! -f /usr/include/elfutils/libdwfl.h ]; then
-  echo "[PREFLIGHT ERROR] /usr/include/elfutils/libdwfl.h is missing;" \
-       "run scripts/install_system_deps.sh (elfutils-devel on RPM, libdw-dev on apt) in the container" >&2
-  exit 1
+if [ "$BUILD_STAGE" = "all" ] || [ "$BUILD_STAGE" = "ops" ]; then
+  if wants deep-gemm-ascend && [ ! -f /usr/include/elfutils/libdwfl.h ]; then
+    echo "[PREFLIGHT ERROR] /usr/include/elfutils/libdwfl.h is missing;" \
+         "run scripts/install_system_deps.sh (elfutils-devel on RPM, libdw-dev on apt) in the container" >&2
+    exit 1
+  fi
 fi
 
+PATCH_ARG=()
+if [ -n "$PATCH_REV" ]; then
+  PATCH_ARG=(--patch-rev "$PATCH_REV")
+fi
+
+if [ "$BUILD_STAGE" = "all" ] || [ "$BUILD_STAGE" = "ops" ]; then
 echo "=== [1/6] Fetch pinned upstream sources ==="
 FETCH_ARGS=(--src-dir "$SRC_DIR" --packages "$PACKAGES")
 if [ "${SKIP_FETCH:-0}" = "1" ]; then
   python3 "$REPO_ROOT/build/fetch_sources.py" "${FETCH_ARGS[@]}" --verify-only
 else
   python3 "$REPO_ROOT/build/fetch_sources.py" "${FETCH_ARGS[@]}"
-fi
-
-PATCH_ARG=()
-if [ -n "$PATCH_REV" ]; then
-  PATCH_ARG=(--patch-rev "$PATCH_REV")
 fi
 
 echo "=== [2/6] Build selected ABI-compatible wheels on CPU ==="
@@ -194,11 +211,42 @@ done
 
 if (( ${#BUILT_WHEELS[@]} )); then
   python3 -m pip install -q --no-deps --force-reinstall "${BUILT_WHEELS[@]}"
-  python3 "$REPO_ROOT/tests/test_clean_import.py" --packages "$PACKAGES"
+  if [ "$BUILD_STAGE" = "all" ] || [ "$BUILD_STAGE" = "ops" ]; then
+    python3 "$REPO_ROOT/tests/test_clean_import.py" --packages "$PACKAGES"
+  fi
 else
   echo "[skip] no wheels present for clean-import gate"
 fi
+else
+  # precompile-jit / pack-jit stages reuse prebuilt operator wheels in $OUT_DIR/wheels.
+  shopt -s nullglob
+  BUILT_WHEELS=("$OUT_DIR/wheels/"*.whl)
+  shopt -u nullglob
+  HAVE_ALL_WHEELS=1
+  for pkg in ${WHEEL_PACKAGES//,/ }; do
+    shopt -s nullglob
+    matches=("$OUT_DIR/wheels/$(dist_prefix "$pkg")-"*.whl)
+    shopt -u nullglob
+    if (( ${#matches[@]} == 0 )); then
+      HAVE_ALL_WHEELS=0
+    fi
+  done
+  if (( ! HAVE_ALL_WHEELS )); then
+    echo "BUILD_STAGE=$BUILD_STAGE requires all five operator wheels in $OUT_DIR/wheels" >&2
+    exit 1
+  fi
+  if [ "$BUILD_STAGE" = "precompile-jit" ]; then
+    FETCH_ARGS=(--src-dir "$SRC_DIR" --packages flash-mla-ascend)
+    if [ "${SKIP_FETCH:-0}" = "1" ]; then
+      python3 "$REPO_ROOT/build/fetch_sources.py" "${FETCH_ARGS[@]}" --verify-only
+    else
+      python3 "$REPO_ROOT/build/fetch_sources.py" "${FETCH_ARGS[@]}"
+    fi
+  fi
+  python3 -m pip install -q --no-deps --force-reinstall "${BUILT_WHEELS[@]}"
+fi
 
+if [ "$BUILD_STAGE" = "all" ] || [ "$BUILD_STAGE" = "precompile-jit" ]; then
 if wants deep-jit-cache-a5; then
   if (( ! HAVE_ALL_WHEELS )); then
     echo "deep-jit-cache-a5 needs all five wheels in $OUT_DIR/wheels; build them or drop it from PACKAGES." >&2
@@ -213,7 +261,16 @@ if wants deep-jit-cache-a5; then
     --cache-dir "$OUT_DIR/work/tilelang" --deepinfer-src "$SRC_DIR/DeepInfer" --core-configs "$CORE_CONFIGS" --workers "$WORKERS"
   python3 "$REPO_ROOT/build/precompile_deepgemm.py" \
     --cache-dir "$OUT_DIR/work/dg_jit" --core-configs "$CORE_CONFIGS" --workers "$WORKERS"
+fi
+fi
 
+if [ "$BUILD_STAGE" = "precompile-jit" ]; then
+  echo "PRECOMPILE_JIT_DONE ($CORE_CONFIGS)"
+  exit 0
+fi
+
+if [ "$BUILD_STAGE" = "all" ] || [ "$BUILD_STAGE" = "pack-jit" ]; then
+if wants deep-jit-cache-a5; then
   # The JIT cache ships as the deep_jit_cache_a5 wheel; no separate .tar.gz is
   # produced anymore (see upstream commit "drop redundant cache .tar.gz").
   echo "=== [5/6] Pack unified JIT cache wheel and verify integrity ==="
@@ -230,6 +287,12 @@ if wants deep-jit-cache-a5; then
   python3 "$REPO_ROOT/tests/test_cache_integrity.py" "$CACHE_WHEEL"
 else
   echo "=== [4/6] [5/6] Skipped: deep-jit-cache-a5 not selected ==="
+fi
+fi
+
+if [ "$BUILD_STAGE" = "ops" ] && wants deep-jit-cache-a5; then
+  echo "BUILD_OPS_DONE"
+  exit 0
 fi
 
 echo "=== [6/6] Stage flat PyPI wheel release directory & verify SHA256SUMS ==="
