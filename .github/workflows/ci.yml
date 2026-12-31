@@ -116,8 +116,8 @@ jobs:
         include: ${{ fromJson(needs.l1-static-checks.outputs.arch_matrix) }}
     # GitHub-hosted runners (4 vCPU / 16 GB RAM / ~72 GB root disk).
     runs-on: ${{ matrix.runner }}
-    # The JIT precompile takes ~60-120 min on 4 vCPU.
-    timeout-minutes: 300
+    # The 3-core-config (28/32/36) JIT precompile takes ~225-330 min on 4 vCPU.
+    timeout-minutes: 360
     outputs:
       # Shared with publish-obs so it can download all matrix artifacts for this CANN tag.
       artifact_prefix: ${{ steps.artifact.outputs.prefix }}
@@ -183,7 +183,7 @@ jobs:
           docker run --rm --security-opt seccomp=unconfined \
             -v "$PWD:/repo" \
             -w /repo \
-            -e MAX_JOBS=2 \
+            -e MAX_JOBS=3 \
             -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
             -e PACKAGES="$PACKAGES" \
             -e DEEP_CANN_VERSION="$DEEP_CANN_VERSION" \
