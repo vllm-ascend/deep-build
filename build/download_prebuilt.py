@@ -242,6 +242,18 @@ def stage_from_sums_url(
     return len(entries)
 
 
+def resolve_staging_url(base_url: str, rel_path: str) -> str:
+    """Join a secret HTTPS staging base URL with a validated relative SHA256SUMS path."""
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"STAGING_BASE_URL must be https:// (got scheme={parsed.scheme!r})")
+    clean = rel_path.strip().lstrip("/")
+    if not clean or "://" in clean or "\\" in clean or ".." in clean.split("/"):
+        raise ValueError(f"Unsafe relative staging path: {rel_path!r}")
+    base_path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"{base_path}/{clean}", "", ""))
+
+
 def parse_url_list(raw_values: list[str]) -> list[str]:
     urls: list[str] = []
     for raw in raw_values:
@@ -262,20 +274,36 @@ def main(argv: list[str] | None = None) -> int:
         help="HTTPS URL(s) to SHA256SUMS (comma/whitespace-separated or repeated)",
     )
     parser.add_argument(
+        "--staging-base-url",
+        default="",
+        help="Optional secret HTTPS base URL prepended to --staging-sums-path entries",
+    )
+    parser.add_argument(
+        "--staging-sums-path",
+        action="append",
+        default=[],
+        help="Relative SHA256SUMS path(s) under --staging-base-url (comma/whitespace-separated or repeated)",
+    )
+    parser.add_argument(
         "--expected-sums-sha256",
         action="append",
         default=[],
-        help="Optional SHA-256 digest(s) corresponding 1:1 to --sha256sums-url",
+        help="Optional SHA-256 digest(s) corresponding 1:1 to resolved SHA256SUMS URLs",
     )
     parser.add_argument("--manifest", type=Path, default=None, help="Path to manifest.json")
     args = parser.parse_args(argv)
 
     urls = parse_url_list(args.sha256sums_url)
+    rel_paths = parse_url_list(args.staging_sums_path)
+    if rel_paths:
+        if not args.staging_base_url.strip():
+            parser.error("--staging-sums-path requires --staging-base-url")
+        urls.extend(resolve_staging_url(args.staging_base_url, rel) for rel in rel_paths)
     expected_digests = parse_url_list(args.expected_sums_sha256)
     if expected_digests and len(expected_digests) != len(urls):
-        parser.error("--expected-sums-sha256 count must match --sha256sums-url count")
+        parser.error("--expected-sums-sha256 count must match total SHA256SUMS URL count")
     if not args.merge_dir and not urls:
-        parser.error("Provide at least one --merge-dir or --sha256sums-url")
+        parser.error("Provide at least one --merge-dir, --staging-sums-path, or --sha256sums-url")
 
     allowed = load_allowed_projects(args.manifest)
     if args.out.exists():

@@ -113,3 +113,16 @@ def test_stage_from_dir_rejects_checksum_mismatch(tmp_path: Path):
 
     with pytest.raises(ValueError, match="sha256 mismatch"):
         dp.stage_from_dir(src, tmp_path / "out", dp.load_allowed_projects(), {})
+
+
+def test_resolve_staging_url_joins_relative_paths_and_blocks_traversal():
+    url = dp.resolve_staging_url(
+        "https://example.invalid/staging/wheels/",
+        "deep-build/p6/cann9.3.0.20261222201300/x86_64/SHA256SUMS",
+    )
+    assert url == "https://example.invalid/staging/wheels/deep-build/p6/cann9.3.0.20261222201300/x86_64/SHA256SUMS"
+    for bad in ("../secret/SHA256SUMS", "https://other.invalid/SHA256SUMS", ""):
+        with pytest.raises(ValueError):
+            dp.resolve_staging_url("https://example.invalid/staging/wheels", bad)
+    with pytest.raises(ValueError):
+        dp.resolve_staging_url("http://example.invalid/staging/wheels", "deep-build/p6/SHA256SUMS")
