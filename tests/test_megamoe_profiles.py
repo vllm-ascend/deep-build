@@ -16,7 +16,7 @@ def test_w4a8_offline_requests_keep_legacy_defaults():
     tasks = _build_w4a8_moe_tasks(dg)
     for _, compile_kernel in tasks:
         compile_kernel()
-    assert len(calls) == 232
+    assert len(calls) == 239
     assert {p["num_ranks"] for p in calls} == {8, 16, 32, 64, 128}
     assert {(p["num_experts"], p["num_topk"]) for p in calls} == {(384, 6), (400, 6), (416, 6), (128, 3)}
     assert any(p["base_num_experts"] == 384 for p in calls)

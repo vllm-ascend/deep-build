@@ -62,8 +62,8 @@ MHC_ROWS = tuple(range(1, 1025)) + (
 GATE_ROWS = GEMM_ROWS
 LMHEAD_ROWS = GEMM_ROWS
 MOE_RANK_MAX_TOKENS = {
-    # Prefill (EP8, up to 32768 incl. 5120 PD profile) + Decode (EP8/16/32/64/128, incl. 384 DSpark k=5)
-    8: (256, 384, 512, 1024, 2048, 4096, 5120, 8192, 16384, 32768),
+    # Prefill (EP8, up to 32768 incl. 5120/10240 PD profiles) + Decode (EP8/16/32/64/128, incl. 384 DSpark k=5)
+    8: (256, 384, 512, 1024, 2048, 4096, 5120, 8192, 10240, 16384, 32768),
     16: (256, 384, 512, 1024, 2048),
     32: (256, 384, 512, 1024, 2048),
     64: (256, 384, 512, 1024, 2048),

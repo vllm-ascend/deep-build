@@ -345,7 +345,12 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
     assert 1 in pg.GEMM_ROWS and 128 in pg.GEMM_ROWS and 512 in pg.GEMM_ROWS and 1024 in pg.GEMM_ROWS
     assert 5120 in pg.GEMM_ROWS and 12672 in pg.GEMM_ROWS and 16384 in pg.GEMM_ROWS and 32768 in pg.GEMM_ROWS
 
-    assert 5120 in pg.MOE_RANK_MAX_TOKENS[8] and 16384 in pg.MOE_RANK_MAX_TOKENS[8] and 32768 in pg.MOE_RANK_MAX_TOKENS[8]
+    assert (
+        5120 in pg.MOE_RANK_MAX_TOKENS[8]
+        and 10240 in pg.MOE_RANK_MAX_TOKENS[8]
+        and 16384 in pg.MOE_RANK_MAX_TOKENS[8]
+        and 32768 in pg.MOE_RANK_MAX_TOKENS[8]
+    )
     for ep, caps in pg.MOE_RANK_MAX_TOKENS.items():
         assert 384 in caps, f"Missing Decode mnbt=384 for MegaMoE EP{ep}"
 
@@ -360,7 +365,7 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
     for name, fn in pg._build_mega_gate_and_moe_tasks(mock_dg):
         if name.startswith("PR24148:MegaMoE["):
             fn()
-    assert len(moe_calls) == 232
+    assert len(moe_calls) == 239
     for eplb_experts in (400, 416):
         assert any(
             c["num_ranks"] == 8 and c["num_experts"] == eplb_experts and c["num_max_tokens_per_rank"] == 32768

@@ -16,8 +16,8 @@ ENGRAM_NUM_EMBEDDINGS = (384006168, 384016682)
 ENGRAM_HEAD_DIM = 256
 ENGRAM_ENTRIES_PER_TOKEN = 24  # (engram_max_ngram_size - 1) * engram_n_heads = 3 * 8
 ENGRAM_DP_MAX_TOKENS = {
-    # Prefill DP8 with DeepEP host-storage offload (up to 32768), plus Decode EDP row-sharding (incl. 384 DSpark k=5)
-    8: (256, 384, 512, 1024, 2048, 4096, 5120, 8192, 16384, 32768),
+    # Prefill DP8 with DeepEP host-storage offload (up to 32768, incl. 5120/10240), plus Decode EDP row-sharding (incl. 384 DSpark k=5)
+    8: (256, 384, 512, 1024, 2048, 4096, 5120, 8192, 10240, 16384, 32768),
     16: (256, 384, 512, 1024, 2048),
     32: (256, 384, 512, 1024, 2048),
     64: (256, 384, 512, 1024, 2048),

@@ -12,7 +12,7 @@ Covers 100% of TileLang kernels across DeepGEMM, FlashMLA KV, CandidateBlocks, T
      - load_paged_kv_cache_tl (compact + 67584 + 131072 physical page strides for FP4, plus FP4_INDEX batch=1/4)
      - fused_norm_rope_hadamard_cast_store_kvcache_tl (return_norm=False/True, positions_dtype=int32/int64, all 3 row intervals)
   3. deepinfer_candidate_blocks:
-     - candidate_block_max_tl (max_model_len=139264, block_size=8/16)
+     - candidate_block_max_tl (max_model_len=139264/163840/262144/524288/1048576, block_size=8/16)
      - get_candidate_compact_lens_tl (topk_blocks=2048, block_size=8/16)
      - restore_candidate_indices_inplace_tl (topk_tokens=512, topk_blocks=2048, block_size=8/16, has_offset=False/True)
   4. tile_kernels.quant:
@@ -236,7 +236,7 @@ def _build_tasks(candidate_blocks_py: Path, *, num_aicore: int, num_vec: int) ->
     # 3. Candidate blocks (DeepInfer asc/candidate_blocks.py)
     cb = _load_candidate_blocks(candidate_blocks_py)
     for block_size in (8, 16):
-        for max_model_len in (139264, 163840):
+        for max_model_len in (139264, 163840, 262144, 524288, 1048576):
             tasks.append(("candidate_blocks", lambda ml=max_model_len, bs=block_size: cb.candidate_block_max_tl(ml, bs)))
         tasks.append(("candidate_blocks", lambda bs=block_size: cb.get_candidate_compact_lens_tl(2048, bs)))
         for has_offset in (False, True):
